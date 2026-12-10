@@ -136,9 +136,20 @@ void halt() {
 static void loopDuringDisplayRefresh();
 #endif
 
+#ifdef TIMPULSE_BOOTLOG
+  #define TLOG(m) do { Serial.print("[boot] " m "\r\n"); Serial.flush(); } while (0)
+#else
+  #define TLOG(m) do {} while (0)
+#endif
+
 void setup() {
   Serial.begin(115200);
+#ifdef TIMPULSE_BOOTLOG
+  { uint32_t t0 = millis(); while (!Serial && millis() - t0 < 25000) delay(10); delay(200); }
+#endif
+  TLOG("board.begin");
   board.begin();
+  TLOG("board.begin done");
 
 #ifdef HAS_EXTERNAL_WATCHDOG
   external_watchdog.begin();
@@ -146,7 +157,9 @@ void setup() {
 
 #ifdef DISPLAY_CLASS
   DisplayDriver* disp = NULL;
+  TLOG("display.begin");
   if (display.begin()) {
+    TLOG("display.begin OK");
     disp = &display;
     disp->startFrame();
   #ifdef ST7789
@@ -157,7 +170,9 @@ void setup() {
   }
 #endif
 
-  if (!radio_init()) { halt(); }
+  TLOG("display done");
+  if (!radio_init()) { TLOG("radio_init FAILED"); halt(); }
+  TLOG("radio ok");
 
   fast_rng.begin(radio_driver.getRngSeed());
 
@@ -175,8 +190,10 @@ void setup() {
       ExtraFS.begin();
   #endif
   #endif
+  TLOG("fs ok");
   store.begin();
   the_mesh.begin();
+  TLOG("mesh.begin ok");
 #elif defined(RP2040_PLATFORM)
   LittleFS.begin();
   store.begin();
@@ -216,6 +233,7 @@ void setup() {
     prefix = "";
     ble_name = the_mesh.getNodePrefs()->ble_name;
   }
+  TLOG("ble begin");
   bluetooth_interface.begin((const char *) prefix, ble_name, the_mesh.getBLEPin());
   interface_manager.addInterface(InterfaceType::Bluetooth, &bluetooth_interface);
 #endif
@@ -314,14 +332,19 @@ void setup() {
   interface_manager.addInterface(InterfaceType::HardwareSerial, &hardware_serial_interface);
 #endif
 
+  TLOG("startInterface");
   the_mesh.startInterface(interface_manager);
+  TLOG("sensors.begin");
   sensors.begin();
+  TLOG("sensors ok");
 
 #if ENV_INCLUDE_GPS == 1
   the_mesh.applyGpsPrefs();
+  TLOG("gps prefs ok");
 #endif
 
 #ifdef DISPLAY_CLASS
+  TLOG("ui_task.begin");
   ui_task.begin(disp, &sensors, the_mesh.getNodePrefs(), &interface_manager, &the_mesh, the_mesh.getBLEPin(), FIRMWARE_VERSION, FIRMWARE_BUILD_DATE);
   the_mesh.setListener(&ui_task);
 #ifdef EINK_REFRESH_LOOP

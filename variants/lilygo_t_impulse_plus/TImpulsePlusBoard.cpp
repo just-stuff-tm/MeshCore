@@ -31,9 +31,10 @@ void TImpulsePlusBoard::begin() {
   // wastes current through a pull-down while idle
   pinMode(TTP223_KEY, INPUT);
 
-  #if defined(PIN_WIRE_SDA) && defined(PIN_WIRE_SCL)
-    Wire.setPins(PIN_WIRE_SDA, PIN_WIRE_SCL);
-  #endif
+  // Use the screen pins directly: variant.h #defines PIN_WIRE_SDA/SCL as 26/27, which
+  // silently overrides the -D PIN_WIRE_SDA=SCREEN_SDA from platformio.ini, so the OLED
+  // was never reachable (display.begin() failed and no screen was ever shown).
+  Wire.setPins(SCREEN_SDA, SCREEN_SCL);
 
   Wire.begin();
 

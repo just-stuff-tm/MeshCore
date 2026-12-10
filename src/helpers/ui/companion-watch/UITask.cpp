@@ -1299,6 +1299,21 @@ bool UITask::isButtonPressed() const {
 
 void UITask::loop() {
   char c = 0;
+#ifdef TIMPULSE_BOOTLOG
+  {  // diagnostic build only: USB log for the first 5 minutes (would disturb the USB companion protocol)
+    static unsigned long next_log = 0; static int last_lvl = -1; static uint32_t edges = 0;
+    int lvl = digitalRead(PIN_USER_BTN);
+    if (last_lvl >= 0 && lvl != last_lvl) edges++;
+    last_lvl = lvl;
+    if (millis() < 300000UL && millis() >= next_log) {
+      next_log = millis() + 3000;
+      Serial.printf("[tip] up=%lus display=%s on=%d touch=%d edges=%lu batt=%umV usb=%d ble=%d msgs=%d page_ui=%s\r\n",
+        (unsigned long)(millis() / 1000), _display ? "yes" : "NO", _display ? (int)_display->isOn() : -1, lvl,
+        (unsigned long)edges, (unsigned)getBattMilliVolts(), (int)board.isExternalPowered(), (int)hasConnection(),
+        getUnreadCount(), curr == splash ? "splash" : (curr == home ? "home" : "other"));
+    }
+  }
+#endif
 #if UI_HAS_JOYSTICK
   int ev = user_btn.check();
   if (_locked) ev = handleLocked(ev, KEY_ENTER);
