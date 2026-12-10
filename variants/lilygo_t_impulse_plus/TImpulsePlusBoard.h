@@ -7,6 +7,12 @@
 class TImpulsePlusBoard : public NRF52BoardDCDC {
 protected:
   uint8_t btn_prev_state;
+  uint16_t _batt_mv = 0;
+  unsigned long _batt_ms = 0;
+  bool _chg_ok = false;
+  bool _chg_pg = false;
+  uint8_t _chg_state = 0;
+  unsigned long _chg_next = 0;
 
 public:
   TImpulsePlusBoard() : NRF52Board("T-Impulse-Plus_OTA") {}
@@ -21,27 +27,36 @@ public:
   }
 #endif
 
+  // Battery: P0.05 (AIN3) behind a 1:1 divider (100K/100K, 10nF) that is switched
+  // from VBAT by Q4 via P0.25 (HIGH = measure). 3.0V reference, 12 bit.
+  // Cached for 2 s: the old 110 ms of delay() on every call stalled the main loop
+  // (the UI asks for the battery on every redraw), long enough to overflow the GPS UART buffer.
   uint16_t getBattMilliVolts() override {
-    // enable battery voltage measurement
-    digitalWrite(BATTERY_MEASUREMENT_CONTROL, HIGH);
-    delay(100);
+    chargerService();
+    if (_batt_ms != 0 && (uint32_t)(millis() - _batt_ms) < 2000) return _batt_mv;
 
+    digitalWrite(BATTERY_MEASUREMENT_CONTROL, HIGH);  // divider on
     analogReadResolution(12);
-    analogReference(AR_INTERNAL);
-    delay(10);
+    analogReference(AR_INTERNAL_3_0);                 // 3.0V full scale
+    delay(10);                                        // divider/10nF settle (RC = 0.5 ms)
+    (void)analogRead(BATTERY_ADC_DATA);               // discard first sample
+    uint32_t sum = 0;
+    for (int i = 0; i < 8; i++) sum += analogRead(BATTERY_ADC_DATA);
+    digitalWrite(BATTERY_MEASUREMENT_CONTROL, LOW);   // divider off (no drain)
 
-    // read battery voltage
-    int adcvalue = 0;
-    analogReadResolution(12);
-    analogReference(AR_INTERNAL_3_0);
-    delay(10);
-    adcvalue = analogRead(BATTERY_ADC_DATA);
-
-    // disable battery voltage measurement
-    digitalWrite(BATTERY_MEASUREMENT_CONTROL, LOW);
-
-    return ((adcvalue * ((3000.0 / 4096.0)))) * 2.0;
+    _batt_mv = (uint16_t)((sum / 8.0f) * (3000.0f / 4096.0f) * 2.0f + 0.5f);
+    _batt_ms = millis() ? millis() : 1;
+    return _batt_mv;
   }
+
+  // SGM41562 charger, I2C 0x03 on P1.08 (SDA) / P0.11 (SCL). Out of power-on reset it sits
+  // in "default mode" with charging DISABLED (REG01 CEB=1) and a watchdog that resets
+  // it back to that state, so the firmware must enable charging and stop the watchdog.
+  void chargerBegin();
+  void chargerService(bool force = false);   // call often; rate-limits itself to every 10 s
+  // 0 = charger not answering, 1 = not charging, 2 = pre-charge, 3 = charging, 4 = charge done
+  uint8_t getChargeState() const { return _chg_state; }
+  bool isChargerInputGood() const { return _chg_pg; }   // charger sees valid VBUS
 
   const char* getManufacturerName() const override {
     return "LilyGo T-Impulse-Plus";
