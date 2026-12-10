@@ -138,6 +138,29 @@ static const char* const WATCH_MON[12] = { "Jan","Feb","Mar","Apr","May","Jun","
 #if defined(BLE_PIN_CODE) && defined(NRF52_PLATFORM)
   extern volatile uint32_t ble_pairing_request_ms;   // set by SerialBLEInterface passkey callback
 #endif
+
+// Number of phones bonded to us (Bluefruit keeps one file per bond in /adafruit/bond_prph),
+// re-counted at most every 10 s.
+static int watchBondCount() {
+#if defined(BLE_PIN_CODE) && defined(NRF52_PLATFORM)
+  static int count = -1;
+  static unsigned long next = 0;
+  if (count < 0 || (long)(millis() - next) >= 0) {
+    next = millis() + 10000;
+    int n = 0;
+    Adafruit_LittleFS_Namespace::File dir = InternalFS.open("/adafruit/bond_prph");
+    if (dir && dir.isDirectory()) {
+      Adafruit_LittleFS_Namespace::File f = dir.openNextFile();
+      while (f) { if (!f.isDirectory()) n++; f.close(); f = dir.openNextFile(); }
+    }
+    if (dir) dir.close();
+    count = n;
+  }
+  return count;
+#else
+  return 0;
+#endif
+}
 // ---------------------------------------------------------------
 
 // 64x32 window: 10 columns x 4 rows of 6x8 text
@@ -462,7 +485,8 @@ public:
       display.drawTextLeftAlign(0, 25, tmp);
       if (_task->hasConnection()) strcpy(tmp, "BLE ok");
       else if (!_task->isBluetoothEnabled()) strcpy(tmp, "BLE off");
-      else snprintf(tmp, sizeof(tmp), "%06lu", (unsigned long)_task->getBLEPin());
+      else if (_task->showBLEPin()) snprintf(tmp, sizeof(tmp), "%06lu", (unsigned long)_task->getBLEPin());
+      else strcpy(tmp, "BLE --");
       display.drawTextRightAlign(display.width() - 1, 25, tmp);
       return 5000;
     }
@@ -496,7 +520,8 @@ public:
       watchRow(display, 0, tmp);
       if (_task->hasConnection()) strcpy(tmp, "Ph: BLE ok");
       else if (!_task->isBluetoothEnabled()) strcpy(tmp, "Ph: BLE off");
-      else snprintf(tmp, sizeof(tmp), "Ph:%06lu", (unsigned long)_task->getBLEPin());
+      else if (_task->showBLEPin()) snprintf(tmp, sizeof(tmp), "Ph:%06lu", (unsigned long)_task->getBLEPin());
+      else strcpy(tmp, "Ph: --");
       watchRow(display, 1, tmp);
       if (_task->_heard_ts == 0) {
         display.setColor(UIColor::secondary_txt);
@@ -582,7 +607,9 @@ public:
     if (_page == HomePage::BLUETOOTH) {
       watchRow(display, 0, "Bluetooth");
       watchRow(display, 1, _task->isBluetoothEnabled() ? "ON" : "OFF");
-      snprintf(tmp, sizeof(tmp), "PIN %06lu", (unsigned long)_task->getBLEPin());
+      if (_task->hasConnection()) strcpy(tmp, "connected");
+      else if (_task->showBLEPin()) snprintf(tmp, sizeof(tmp), "PIN %06lu", (unsigned long)_task->getBLEPin());
+      else strcpy(tmp, "paired");
       display.setColor(UIColor::secondary_txt);
       watchRow(display, 2, tmp);
       watchRow(display, 3, "hold=flip");
@@ -668,7 +695,7 @@ public:
         display.drawTextRightAlign(display.width() - 1, 55, "BLE ok");
       } else if (!_task->isBluetoothEnabled()) {
         display.drawTextRightAlign(display.width() - 1, 55, "BLE off");
-      } else if (_task->getBLEPin() != 0) {
+      } else if (_task->showBLEPin()) {
         snprintf(tmp, sizeof(tmp), "PIN %06lu", (unsigned long)_task->getBLEPin());
         display.drawTextRightAlign(display.width() - 1, 55, tmp);
       }
@@ -708,7 +735,8 @@ public:
       display.drawTextLeftAlign(0, 19, tmp);
       if (_task->hasConnection()) strcpy(tmp, "Phone: connected");
       else if (!_task->isBluetoothEnabled()) strcpy(tmp, "Phone: BLE off");
-      else snprintf(tmp, sizeof(tmp), "Phone: -- PIN %06lu", (unsigned long)_task->getBLEPin());
+      else if (_task->showBLEPin()) snprintf(tmp, sizeof(tmp), "Phone: -- PIN %06lu", (unsigned long)_task->getBLEPin());
+      else strcpy(tmp, "Phone: --");
       display.drawTextLeftAlign(0, 30, tmp);
       if (_task->_heard_ts == 0) {
         display.setColor(UIColor::secondary_txt);
@@ -773,7 +801,7 @@ public:
           display.setColor(UIColor::warning_txt);
           display.setTextSize(1);
           display.drawTextCentered(display.width() / 2, 51, "< Connected >");
-        } else if (_task->getBLEPin() != 0) { // BT pin
+        } else if (_task->showBLEPin()) { // BT pin
           display.setColor(UIColor::warning_txt);
           display.setTextSize(1);
           snprintf(tmp, sizeof(tmp), "Pin:%lu", (unsigned long)_task->getBLEPin());
@@ -811,7 +839,7 @@ public:
             display.drawTextCentered(display.width() / 2, 110, "< Connected >");
           else
             display.drawTextCentered(display.width() / 2, 43, "< Connected >");
-        } else if (_task->getBLEPin() != 0) { // BT pin
+        } else if (_task->showBLEPin()) { // BT pin
           display.setColor(UIColor::warning_txt);
           sprintf(tmp, "Pin:%lu", (unsigned long)_task->getBLEPin());
           if (_node_prefs->ui_show_clock) {
@@ -1272,6 +1300,14 @@ public:
     return false;
   }
 };
+
+bool UITask::showBLEPin() {
+  if (_ble_pin == 0 || !isBluetoothEnabled() || hasConnection()) return false;
+#if defined(BLE_PIN_CODE) && defined(NRF52_PLATFORM)
+  if (ble_pairing_request_ms != 0 && (millis() - ble_pairing_request_ms) < 30000) return true;
+#endif
+  return watchBondCount() == 0;   // nothing bonded yet: show it so the first phone can pair
+}
 
 void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* node_prefs, MultiSerialInterface* serial,
                    BaseChatMesh* mesh, uint32_t ble_pin, const char* ver, const char* build_date)

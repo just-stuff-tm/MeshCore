@@ -145,6 +145,7 @@ public:
 
   BaseChatMesh* getMesh() const { return the_mesh; }
   uint32_t getBLEPin() const  { return _ble_pin; }
+  bool showBLEPin();   // PIN only while pairing, or while no phone is bonded and none is connected
 
   bool isBuzzerQuiet() { 
 #ifdef PIN_BUZZER
