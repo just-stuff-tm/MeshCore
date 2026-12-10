@@ -39,4 +39,58 @@ void TImpulsePlusBoard::begin() {
   Wire.begin();
 
   delay(10); // give sx1262 some time to power up
+
+  chargerBegin();
+}
+
+// ---- SGM41562 charger (own I2C bus: the OLED is on P0.20/P0.15, the charger on P1.08/P0.11) ----
+#define SGM_ADDR   0x03
+#define SGM_REG01  0x01   // CEB (bit3) = 1 -> charge disabled (power-on default!)
+#define SGM_REG05  0x05   // WATCHDOG[1:0] (bits 6:5), power-on default 160 s
+#define SGM_REG08  0x08   // CHG_STAT (4:3), PG_STAT (1)
+#define SGM_REG0B  0x0B   // chip id
+
+static bool sgmWrite(uint8_t reg, uint8_t val) {
+  Wire1.beginTransmission(SGM_ADDR);
+  Wire1.write(reg);
+  Wire1.write(val);
+  return Wire1.endTransmission() == 0;
+}
+
+static bool sgmRead(uint8_t reg, uint8_t& val) {
+  Wire1.beginTransmission(SGM_ADDR);
+  Wire1.write(reg);
+  if (Wire1.endTransmission(false) != 0) return false;
+  if (Wire1.requestFrom((uint8_t)SGM_ADDR, (uint8_t)1) != 1) return false;
+  val = Wire1.read();
+  return true;
+}
+
+void TImpulsePlusBoard::chargerBegin() {
+  Wire1.setPins(IIC_SDA_1, IIC_SCL_1);
+  Wire1.begin();
+  Wire1.setClock(100000);
+  chargerService(true);
+}
+
+void TImpulsePlusBoard::chargerService(bool force) {
+  if (!force && (long)(millis() - _chg_next) < 0) return;
+  _chg_next = millis() + 10000;
+
+  uint8_t r;
+  if (!sgmRead(SGM_REG08, r)) {   // no ACK: not present on this board revision, or bus fault
+    _chg_ok = false;
+    _chg_state = 0;
+    _chg_pg = false;
+    return;
+  }
+  _chg_ok = true;
+  _chg_pg = (r & 0x02) != 0;
+  _chg_state = 1 + ((r >> 3) & 0x03);
+
+  // Same values LilyGO's own driver writes at init (REG05 0x1A, REG01 0xA4), but only when needed:
+  // watchdog off (any write also restarts it, and a plug-in event re-arms it to 40 s), charging on.
+  uint8_t v;
+  if (sgmRead(SGM_REG05, v) && (v & 0x60)) sgmWrite(SGM_REG05, 0x1A);
+  if (sgmRead(SGM_REG01, v) && (v & 0x08)) sgmWrite(SGM_REG01, 0xA4);
 }

@@ -3,6 +3,9 @@
 #include "target.h"
 #include <time.h>
 #include <RTClib.h>
+#ifdef NRF52_PLATFORM
+  #include <InternalFileSystem.h>
+#endif
 #ifdef ENABLE_WIFI_INTERFACE
   #include <WiFi.h>
 #endif
@@ -74,17 +77,33 @@ static uint32_t watchLocalTime(uint32_t utc, float tz_offset) {
   return (uint32_t)((int64_t)utc + off);
 }
 
+// Single-cell LiPo open-circuit curve (mV -> %), linear between points. A straight 3.0-4.2 V
+// line reads about 15% too low in the middle of the range (3.77 V is roughly 30%, not 64%).
 static int watchBattPercent(uint16_t mv) {
-#ifndef BATT_MIN_MILLIVOLTS
-  #define BATT_MIN_MILLIVOLTS 3000
+  static const uint16_t pts[][2] = {
+    {3300, 0}, {3500, 5}, {3600, 10}, {3700, 20}, {3750, 30}, {3800, 40}, {3850, 55},
+    {3900, 65}, {3950, 75}, {4000, 82}, {4100, 92}, {4200, 100},
+  };
+  const int n = sizeof(pts) / sizeof(pts[0]);
+  if (mv <= pts[0][0]) return 0;
+  if (mv >= pts[n - 1][0]) return 100;
+  for (int i = 1; i < n; i++) {
+    if (mv <= pts[i][0]) {
+      return pts[i - 1][1] + ((int)mv - pts[i - 1][0]) * (pts[i][1] - pts[i - 1][1]) / (pts[i][0] - pts[i - 1][0]);
+    }
+  }
+  return 100;
+}
+
+// 0 = on battery, 1 = charging, 2 = charge done, 3 = USB present but the charger is not charging
+static int watchChargeState() {
+#ifdef WATCH_HAS_SGM41562
+  uint8_t st = board.getChargeState();
+  if (st == 3 || st == 2) return 1;
+  if (st == 4) return 2;
+  if (st == 1) return board.isChargerInputGood() ? 3 : 0;
 #endif
-#ifndef BATT_MAX_MILLIVOLTS
-  #define BATT_MAX_MILLIVOLTS 4200
-#endif
-  int pct = ((int)mv - BATT_MIN_MILLIVOLTS) * 100 / (BATT_MAX_MILLIVOLTS - BATT_MIN_MILLIVOLTS);
-  if (pct < 0) pct = 0;
-  if (pct > 100) pct = 100;
-  return pct;
+  return board.isExternalPowered() ? 1 : 0;
 }
 
 static void watchFormatAge(char* buf, size_t sz, int secs) {
@@ -280,9 +299,8 @@ class HomeScreen : public UIScreen {
 #endif
     const int minMilliVolts = BATT_MIN_MILLIVOLTS;
     const int maxMilliVolts = BATT_MAX_MILLIVOLTS;
-    int batteryPercentage = ((batteryMilliVolts - minMilliVolts) * 100) / (maxMilliVolts - minMilliVolts);
-    if (batteryPercentage < 0) batteryPercentage = 0; // Clamp to 0%
-    if (batteryPercentage > 100) batteryPercentage = 100; // Clamp to 100%
+    (void)minMilliVolts; (void)maxMilliVolts;
+    int batteryPercentage = watchBattPercent(batteryMilliVolts);
 
     // battery icon
     int iconWidth = 24;
@@ -303,12 +321,10 @@ class HomeScreen : public UIScreen {
 
     // while charging, show a bolt (or a plug once full) just left of the battery,
     // keeping the fill bar itself clean and uninterrupted
-    bool charging = board.isExternalPowered();
+    int chg = watchChargeState();
+    bool charging = chg != 0;
     if (charging) {
-      // There's no charge-complete signal on most boards, so "full" is a high
-      // voltage band rather than an exact 100% (a real pack rarely reads 4.2V).
-      const int BATT_FULL_PCT = 95;
-      const uint8_t* symbol = (batteryPercentage >= BATT_FULL_PCT) ? plug_icon : charging_icon;
+      const uint8_t* symbol = (chg == 2 || (chg == 1 && batteryPercentage >= 100)) ? plug_icon : charging_icon;
       display.setColor(UIColor::title_txt);
       display.drawXbm(iconX - 9, iconY + 1, symbol, 8, 8);
     }
@@ -472,9 +488,9 @@ public:
     }
     if (_page == HomePage::STATUS) {
       uint16_t mv = _task->getBattMilliVolts();
-      bool usb = board.isExternalPowered();
+      int chg = watchChargeState();   // + charging, = full, ! USB but not charging
       int pct = watchBattPercent(mv);
-      snprintf(tmp, sizeof(tmp), "%d%%%s %d.%02dV", pct, usb ? "+" : "", mv / 1000, (mv % 1000) / 10);
+      snprintf(tmp, sizeof(tmp), "%d%%%s %d.%02dV", pct, chg == 1 ? "+" : chg == 2 ? "=" : chg == 3 ? "!" : "", mv / 1000, (mv % 1000) / 10);
       watchRow(display, 0, tmp);
       if (_task->hasConnection()) strcpy(tmp, "Ph: BLE ok");
       else if (!_task->isBluetoothEnabled()) strcpy(tmp, "Ph: BLE off");
@@ -521,7 +537,18 @@ public:
         watchRow(display, 3, tmp);
       } else {
         display.setColor(UIColor::secondary_txt);
-        watchRow(display, 3, gps_state ? "searching" : "hold=on");
+        if (!gps_state) {
+          watchRow(display, 3, "hold=on");
+        } else {
+          char dg[160]; unsigned long ub = 0;
+          dg[0] = 0; nmea->formatDiagnostics(dg, sizeof(dg));
+          const char* p = strstr(dg, "ub:");
+          if (p) ub = strtoul(p + 3, NULL, 10);
+          if (!nmea->isActive()) strcpy(tmp, "searching");        // between duty-cycle windows
+          else if (ub == 0) strcpy(tmp, "NO DATA");               // module silent: wiring/power
+          else snprintf(tmp, sizeof(tmp), "rx %lu", ub);          // bytes heard, still no fix
+          watchRow(display, 3, tmp);
+        }
       }
       return 5000;
     }
@@ -672,10 +699,10 @@ public:
       display.setTextSize(1);
       display.setColor(UIColor::primary_txt);
       uint16_t mv = _task->getBattMilliVolts();
-      bool usb = board.isExternalPowered();
+      int chg = watchChargeState();
       int pct = watchBattPercent(mv);
       snprintf(tmp, sizeof(tmp), "Bat %d%% %d.%02dV %s", pct, mv / 1000, (mv % 1000) / 10,
-               usb ? (pct >= 95 ? "full" : "chg") : "");
+               chg == 1 ? "chg" : chg == 2 ? "full" : chg == 3 ? "NO CHG" : "");
       display.drawTextLeftAlign(0, 19, tmp);
       if (_task->hasConnection()) strcpy(tmp, "Phone: connected");
       else if (!_task->isBluetoothEnabled()) strcpy(tmp, "Phone: BLE off");
@@ -1288,6 +1315,26 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   ui_started_at = millis();
   _alert_expiry = 0;
 
+#if ENV_INCLUDE_GPS == 1 && defined(NRF52_PLATFORM)
+  // Stock firmware leaves GPS off until the phone app turns it on, so a watch that was never
+  // told to would never look for a fix. Switch it on (duty-cycled) once, the first time this
+  // firmware runs; after that the saved setting rules, so turning it off sticks.
+  {
+    static const char* GPS_INIT_MARK = "/watch_gps_init";
+    if (!InternalFS.exists(GPS_INIT_MARK)) {
+      if (!_node_prefs->getGpsPrefs()->isGpsEnabled()) {
+        _node_prefs->getGpsPrefs()->setGpsEnabled(*_sensors, true);
+        if (_node_prefs->getGpsPrefs()->getGpsPeriod() == 0) {
+          _node_prefs->getGpsPrefs()->setGpsPeriod(*_sensors, WATCH_GPS_DEFAULT_PERIOD);
+        }
+        the_mesh->savePrefs();
+      }
+      Adafruit_LittleFS_Namespace::File f(InternalFS);
+      if (f.open(GPS_INIT_MARK, Adafruit_LittleFS_Namespace::FILE_O_WRITE)) { f.write((uint8_t)1); f.close(); }
+    }
+  }
+#endif
+
   splash = new SplashScreen(this, ver, build_date);
   home = new HomeScreen(this, &rtc_clock, sensors, node_prefs);
   msg_preview = new MsgPreviewScreen(this, &rtc_clock);
@@ -1512,10 +1559,15 @@ void UITask::loop() {
     last_lvl = lvl;
     if (millis() < 300000UL && millis() >= next_log) {
       next_log = millis() + 3000;
-      Serial.printf("[tip] up=%lus display=%s on=%d touch=%d edges=%lu batt=%umV usb=%d ble=%d msgs=%d page_ui=%s\r\n",
-        (unsigned long)(millis() / 1000), _display ? "yes" : "NO", _display ? (int)_display->isOn() : -1, lvl,
-        (unsigned long)edges, (unsigned)getBattMilliVolts(), (int)board.isExternalPowered(), (int)hasConnection(),
-        getUnreadCount(), curr == splash ? "splash" : (curr == home ? "home" : "other"));
+      Serial.printf("[tip] up=%lus on=%d touch=%d edges=%lu batt=%umV usb=%d chg=%d pg=%d ble=%d msgs=%d\r\n",
+        (unsigned long)(millis() / 1000), _display ? (int)_display->isOn() : -1, lvl,
+        (unsigned long)edges, (unsigned)getBattMilliVolts(), (int)board.isExternalPowered(),
+        (int)board.getChargeState(), (int)board.isChargerInputGood(), (int)hasConnection(), getUnreadCount());
+#if ENV_INCLUDE_GPS == 1
+      { char dg[160]; dg[0] = 0; LocationProvider* l = sensors.getLocationProvider();
+        if (l) l->formatDiagnostics(dg, sizeof(dg));
+        Serial.printf("[gps] on=%d %s\r\n", getGPSState() ? 1 : 0, dg); }
+#endif
     }
   }
 #endif
@@ -1753,6 +1805,9 @@ void UITask::loop() {
 
 #ifdef PIN_VIBRATION
   vibration.loop();
+#endif
+#ifdef WATCH_HAS_SGM41562
+  board.chargerService();   // keeps charging enabled and the charger watchdog off (rate-limited)
 #endif
 
 #ifdef AUTO_SHUTDOWN_MILLIVOLTS
