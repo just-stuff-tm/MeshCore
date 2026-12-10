@@ -4,7 +4,17 @@
 #include "TImpulsePlusBoard.h"
 
 void TImpulsePlusBoard::begin() {
-  NRF52BoardDCDC::begin();
+  NRF52BoardDCDC::begin();   // REG1 DC/DC (DCC has its 10 uH inductor on this board)
+
+  // REG0 DC/DC: only does anything in high-voltage mode (VDDH supplied); the DCCH inductor
+  // (L5, 10 uH) is fitted on the V1.x schematic, so enable it when the chip reports HV mode.
+  _hv_mode = (NRF_POWER->MAINREGSTATUS & POWER_MAINREGSTATUS_MAINREGSTATUS_Msk) != 0;
+  if (_hv_mode) {
+    uint8_t sd_enabled = 0;
+    sd_softdevice_is_enabled(&sd_enabled);
+    if (sd_enabled) sd_power_dcdc0_mode_set(NRF_POWER_DCDC_ENABLE);
+    else NRF_POWER->DCDCEN0 = 1;
+  }
 
   // turn on 3.3v
   pinMode(RT9080_EN, OUTPUT);
@@ -89,14 +99,23 @@ void TImpulsePlusBoard::chargerService(bool force) {
   _chg_pg = (r & 0x02) != 0;
   _chg_state = 1 + ((r >> 3) & 0x03);
 
-  // Same values LilyGO's own driver writes at init (REG05 0x1A, REG01 0xA4), but only when needed:
-  // watchdog off (any write also restarts it, and a plug-in event re-arms it to 40 s), charging on.
+  // LilyGO's driver (Llgok/cpp_bus_driver, sgm41562xx.cpp Init + sgm41562.cpp) resets the
+  // registers to their power-on values, then writes REG05=0x1A (watchdog off), REG00=0x9F
+  // (500 mA in, 4.6 V), REG08=0x00 and REG01=0xA4 (charging on). We do the same, but only
+  // rewrite a register that differs, so a charge in progress is never interrupted.
+  if (_chg_id == 0xFF) {
+    uint8_t id;
+    if (sgmRead(SGM_REG0B, id)) _chg_id = id;
+  }
   uint8_t v;
-  // REG00: input current limit 500 mA (LilyGO: "USB charge 5V 500mA"), input voltage limit 4.6 V.
-  // That is the power-on value, so this only repairs a charger left in another state. The battery
-  // charge current (REG02) stays at its 128 mA default: 0.64C for the 200 mAh cell, and the
-  // 500 mA input limit has to feed the system as well.
-  if (sgmRead(SGM_REG00, v) && v != 0x9F) sgmWrite(SGM_REG00, 0x9F);
-  if (sgmRead(SGM_REG05, v) && (v & 0x60)) sgmWrite(SGM_REG05, 0x1A);
-  if (sgmRead(SGM_REG01, v) && (v & 0x08)) sgmWrite(SGM_REG01, 0xA4);
+  if (sgmRead(SGM_REG05, v) && (v & 0x60)) sgmWrite(SGM_REG05, 0x1A);   // watchdog off (all models)
+  if (_chg_id == 0x04) {   // plain SGM41562 (the S/A/B variants use other register layouts)
+    if (sgmRead(SGM_REG00, v) && v != 0x9F) sgmWrite(SGM_REG00, 0x9F);   // 500 mA input, VIN_MIN 4.6 V
+    if (sgmRead(SGM_REG08, v) && (v & 0x60)) sgmWrite(SGM_REG08, 0x00);  // no limit release / +200 mA
+    // power-on defaults LilyGO relies on (its init resets to them):
+    if (sgmRead(0x02, v) && (v & 0x3F) != 0x0F) sgmWrite(0x02, 0x0F);    // ICC 128 mA (0.64C)
+    if (sgmRead(0x03, v) && v != 0x91) sgmWrite(0x03, 0x91);             // ITERM 3 mA, 2 A discharge limit
+    if (sgmRead(0x04, v) && v != 0xA3) sgmWrite(0x04, 0xA3);             // 4.20 V, pre-charge to 3.0 V, recharge -200 mV
+  }
+  if (sgmRead(SGM_REG01, v) && (v & 0x08)) sgmWrite(SGM_REG01, 0xA4);   // charging on (all models)
 }
