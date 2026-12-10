@@ -1599,7 +1599,20 @@ void UITask::loop() {
     int lvl = digitalRead(PIN_USER_BTN);
     if (last_lvl >= 0 && lvl != last_lvl) edges++;
     last_lvl = lvl;
-    if (millis() < 300000UL && millis() >= next_log) {
+#ifdef GPS_RAW_ECHO
+    const unsigned long log_window = 1800000UL;   // raw-GPS build: 30 min
+    static unsigned long next_ubx = 20000;
+    if (millis() < log_window && millis() >= next_ubx) {   // poll UBX-MON-VER and UBX-MON-RF
+      next_ubx = millis() + 30000;
+      static const uint8_t mon_ver[] = { 0xB5, 0x62, 0x0A, 0x04, 0x00, 0x00, 0x0E, 0x34 };
+      static const uint8_t mon_rf[]  = { 0xB5, 0x62, 0x0A, 0x38, 0x00, 0x00, 0x42, 0xD0 };
+      Serial1.write(mon_ver, sizeof(mon_ver));
+      Serial1.write(mon_rf, sizeof(mon_rf));
+    }
+#else
+    const unsigned long log_window = 300000UL;
+#endif
+    if (millis() < log_window && millis() >= next_log) {
       next_log = millis() + 3000;
       Serial.printf("[tip] up=%lus on=%d touch=%d edges=%lu batt=%umV usb=%d chg=%d pg=%d id=%02X r2=%02X r3=%02X r4=%02X rC=%02X hv=%d ble=%d msgs=%d\r\n",
         (unsigned long)(millis() / 1000), _display ? (int)_display->isOn() : -1, lvl,

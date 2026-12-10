@@ -328,7 +328,14 @@ public:
     }
 
     int read() {
+#ifdef GPS_RAW_ECHO
+        // diagnostic builds only: copy every GPS byte (NMEA and UBX) to the USB serial port
+        const int c = _hardwareSerial == nullptr ? -1 : _hardwareSerial->read();
+        if (c >= 0) Serial.write((uint8_t)c);
+        return c;
+#else
         return _hardwareSerial == nullptr ? -1 : _hardwareSerial->read();
+#endif
     }
 
     void drain() {
