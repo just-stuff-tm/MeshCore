@@ -117,5 +117,13 @@ void TImpulsePlusBoard::chargerService(bool force) {
     if (sgmRead(0x03, v) && v != 0x91) sgmWrite(0x03, 0x91);             // ITERM 3 mA, 2 A discharge limit
     if (sgmRead(0x04, v) && v != 0xA3) sgmWrite(0x04, 0xA3);             // 4.20 V, pre-charge to 3.0 V, recharge -200 mV
   }
+  if (_chg_id == 0x09) {   // SGM41562S (what this board has): ICC = 8 + 8*n mA (bits 6:0),
+    // VREG = 3.50 V + 10 mV*n (bits 7:1). LilyGO leaves both at power-on values; hold them at or
+    // below 128 mA (0.64C for the 200 mAh cell) and 4.20 V whatever the chip came up with.
+    if (sgmRead(0x02, v) && (v & 0x7F) > 0x0F) sgmWrite(0x02, 0x0F);
+    if (sgmRead(0x04, v) && ((v >> 1) & 0x7F) > 70) sgmWrite(0x04, (uint8_t)((70 << 1) | (v & 0x01)));
+  }
   if (sgmRead(SGM_REG01, v) && (v & 0x08)) sgmWrite(SGM_REG01, 0xA4);   // charging on (all models)
+  sgmRead(0x02, _chg_regs[0]); sgmRead(0x03, _chg_regs[1]); sgmRead(0x04, _chg_regs[2]);
+  sgmRead(0x0C, _chg_regs[3]);
 }
