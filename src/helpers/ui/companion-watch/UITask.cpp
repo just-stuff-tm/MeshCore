@@ -1,6 +1,9 @@
 #include "UITask.h"
 #include <helpers/TxtDataHelpers.h>
 #include "target.h"
+#ifdef WATCH_B_BTN_PIN
+static MomentaryButton b_btn(WATCH_B_BTN_PIN, 1000, true, true);   // active LOW, internal pull-up
+#endif
 #include <time.h>
 #include <RTClib.h>
 #ifdef NRF52_PLATFORM
@@ -1282,6 +1285,9 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 #if defined(PIN_USER_BTN)
   user_btn.begin();
 #endif
+#ifdef WATCH_B_BTN_PIN
+  b_btn.begin();
+#endif
 #if defined(PIN_USER_BTN_ANA)
   analog_btn.begin();
 #endif
@@ -1589,6 +1595,12 @@ void UITask::loop() {
   }
 #elif defined(PIN_USER_BTN)
   int ev = user_btn.check();
+#ifdef WATCH_B_BTN_PIN
+  {  // back "B" contact (P0.24, LilyGo's nRF52840_BOOT): active LOW, acts like the touch key
+    int bev = b_btn.check();
+    if (ev == BUTTON_EVENT_NONE) ev = bev;
+  }
+#endif
   #ifdef UI_HAS_NAV_INPUT
   if (ev == BUTTON_EVENT_CLICK) {
     c = checkDisplayOn(KEY_ENTER);
