@@ -65,6 +65,7 @@ void SSD1306Display::startFrame(ColorVal bkg) {
   _color = SSD1306_WHITE;
   display.setTextColor(_color);
   display.setTextSize(1);
+  display.setTextWrap(false);
   display.cp437(true);         // Use full 256 char 'Code Page 437' font
 }
 
@@ -78,7 +79,7 @@ void SSD1306Display::setColor(ColorVal c) {
 }
 
 void SSD1306Display::setCursor(int x, int y) {
-  display.setCursor(x, y);
+  display.setCursor(x + DISPLAY_WIN_X, y + DISPLAY_WIN_Y);
 }
 
 void SSD1306Display::print(const char* str) {
@@ -86,15 +87,15 @@ void SSD1306Display::print(const char* str) {
 }
 
 void SSD1306Display::fillRect(int x, int y, int w, int h) {
-  display.fillRect(x, y, w, h, _color);
+  display.fillRect(x + DISPLAY_WIN_X, y + DISPLAY_WIN_Y, w, h, _color);
 }
 
 void SSD1306Display::drawRect(int x, int y, int w, int h) {
-  display.drawRect(x, y, w, h, _color);
+  display.drawRect(x + DISPLAY_WIN_X, y + DISPLAY_WIN_Y, w, h, _color);
 }
 
 void SSD1306Display::drawXbm(int x, int y, const uint8_t* bits, int w, int h) {
-  display.drawBitmap(x, y, bits, w, h, _color);
+  display.drawBitmap(x + DISPLAY_WIN_X, y + DISPLAY_WIN_Y, bits, w, h, _color);
 }
 
 uint16_t SSD1306Display::getTextWidth(const char* str) {

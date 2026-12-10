@@ -118,6 +118,23 @@ static const char* const WATCH_MON[12] = { "Jan","Feb","Mar","Apr","May","Jun","
 #endif
 // ---------------------------------------------------------------
 
+// 64x32 window: 10 columns x 4 rows of 6x8 text
+static inline bool watchSmall(DisplayDriver& d) { return d.height() < 40; }
+static void watchRow(DisplayDriver& d, int row, const char* t) { d.drawTextLeftAlign(0, row * 8, t); }
+// one 10-char row of a message, chunked so the whole text scrolls by "pages" every 2.5 s
+static void watchMsgRows(DisplayDriver& d, const char* msg, int first_row, int rows) {
+  char filt[128];
+  d.translateUTF8ToBlocks(filt, msg, sizeof(filt));
+  int len = strlen(filt), per = rows * 10;
+  int chunks = (len + per - 1) / per; if (chunks < 1) chunks = 1;
+  int off = ((millis() / 2500) % chunks) * per;
+  for (int r = 0; r < rows; r++) {
+    char line[11]; int n = len - off - r * 10; if (n < 0) n = 0; if (n > 10) n = 10;
+    memcpy(line, filt + off + r * 10, n); line[n] = 0;
+    d.drawTextLeftAlign(0, (first_row + r) * 8, line);
+  }
+}
+
 class SplashScreen : public UIScreen {
   UITask* _task;
   unsigned long dismiss_after;
@@ -141,6 +158,16 @@ public:
   }
 
   int render(DisplayDriver& display) override {
+    if (watchSmall(display)) {
+      display.setTextSize(1);
+      display.setColor(UIColor::primary_txt);
+      display.drawRect(0, 0, display.width(), display.height());   // shows the visible window edge
+      display.drawTextCentered(display.width() / 2, 3, "MeshCore");
+      display.drawTextCentered(display.width() / 2, 12, _version_info);
+      display.setColor(UIColor::secondary_txt);
+      display.drawTextCentered(display.width() / 2, 21, "T-Impulse+");
+      return 1000;
+    }
     // meshcore logo
     display.setColor(UIColor::corp_blue);
     int logoWidth = 128;
@@ -391,7 +418,168 @@ public:
     }
   }
 
+  // ---------- 64x32 OLED layouts (one function per page) ----------
+  int renderSmall(DisplayDriver& display) {
+    char tmp[40];
+    display.setTextSize(1);
+    display.setColor(UIColor::primary_txt);
+    uint32_t raw_now = _rtc->getCurrentTime();
+    bool rtc_ok = raw_now >= 1735689600UL;
+    if (_page == HomePage::FIRST) {
+      char time_str[8] = "--:--", date_str[16] = "no time sync";
+      if (rtc_ok) {
+        DateTime dt(watchLocalTime(raw_now, _node_prefs->tz_offset));
+        snprintf(time_str, sizeof(time_str), "%02d:%02d", dt.hour(), dt.minute());
+        snprintf(date_str, sizeof(date_str), "%s %s %d", WATCH_DOW[dt.dayOfTheWeek() % 7],
+                 WATCH_MON[(dt.month() + 11) % 12], dt.day());
+      }
+      display.setTextSize(2);
+      display.drawTextCentered(display.width() / 2, 0, time_str);   // 5 chars x 12 px = 60 px
+      display.setTextSize(1);
+      display.setColor(UIColor::secondary_txt);
+      display.drawTextCentered(display.width() / 2, 17, date_str);
+      display.setColor(UIColor::primary_txt);
+      int unread = _task->getUnreadCount();
+      snprintf(tmp, sizeof(tmp), "M%d", unread);
+      display.drawTextLeftAlign(0, 25, tmp);
+      if (_task->hasConnection()) strcpy(tmp, "BLE ok");
+      else if (!_task->isBluetoothEnabled()) strcpy(tmp, "BLE off");
+      else snprintf(tmp, sizeof(tmp), "%06lu", (unsigned long)_task->getBLEPin());
+      display.drawTextRightAlign(display.width() - 1, 25, tmp);
+      return 5000;
+    }
+    if (_page == HomePage::MESSAGES) {
+      if (_task->_last_msg_ts == 0) {
+        snprintf(tmp, sizeof(tmp), "Unread %d", _task->getUnreadCount());
+        watchRow(display, 0, tmp);
+        display.setColor(UIColor::secondary_txt);
+        watchRow(display, 1, "no messages");
+        return 5000;
+      }
+      char age[12];
+      watchFormatAge(age, sizeof(age), (int)(_rtc->getCurrentTime() - _task->_last_msg_ts));
+      char nm[sizeof(_task->_last_msg_from)];
+      display.translateUTF8ToBlocks(nm, _task->_last_msg_from, sizeof(nm));
+      snprintf(tmp, sizeof(tmp), "%d|%s", _task->getUnreadCount(), age);
+      int aw = display.getTextWidth(tmp);
+      display.setColor(UIColor::warning_txt);
+      display.drawTextEllipsized(0, 0, display.width() - aw - 3, nm);
+      display.setColor(UIColor::secondary_txt);
+      display.drawTextRightAlign(display.width() - 1, 0, tmp);
+      display.setColor(UIColor::primary_txt);
+      watchMsgRows(display, _task->_last_msg_text, 1, 3);
+      return 2500;
+    }
+    if (_page == HomePage::STATUS) {
+      uint16_t mv = _task->getBattMilliVolts();
+      bool usb = board.isExternalPowered();
+      int pct = watchBattPercent(mv);
+      snprintf(tmp, sizeof(tmp), "%d%%%s %d.%02dV", pct, usb ? "+" : "", mv / 1000, (mv % 1000) / 10);
+      watchRow(display, 0, tmp);
+      if (_task->hasConnection()) strcpy(tmp, "Ph: BLE ok");
+      else if (!_task->isBluetoothEnabled()) strcpy(tmp, "Ph: BLE off");
+      else snprintf(tmp, sizeof(tmp), "Ph:%06lu", (unsigned long)_task->getBLEPin());
+      watchRow(display, 1, tmp);
+      if (_task->_heard_ts == 0) {
+        display.setColor(UIColor::secondary_txt);
+        watchRow(display, 2, "Heard: none");
+      } else {
+        char age[12], nm[sizeof(_task->_heard_name)];
+        watchFormatAge(age, sizeof(age), (int)(_rtc->getCurrentTime() - _task->_heard_ts));
+        display.translateUTF8ToBlocks(nm, _task->_heard_name, sizeof(nm));
+        int aw = display.getTextWidth(age);
+        display.drawTextEllipsized(0, 16, display.width() - aw - 3, nm);
+        display.drawTextRightAlign(display.width() - 1, 16, age);
+        display.setColor(UIColor::secondary_txt);
+        snprintf(tmp, sizeof(tmp), "S%.1f R%d", _task->_heard_snr, (int)_task->_heard_rssi);
+        watchRow(display, 3, tmp);
+      }
+      return 5000;
+    }
+#if ENV_INCLUDE_GPS == 1
+    if (_page == HomePage::GPS) {
+      LocationProvider* nmea = sensors.getLocationProvider();
+      bool gps_state = _task->getGPSState();
+      uint32_t period = nmea != NULL ? nmea->getGpsPeriod() : 0;
+      bool hasFix = false; char fixs[12] = "no fix";
+      if (nmea != NULL) {
+        uint32_t fa = nmea->getLastFixAge();
+        if (fa != UINT32_MAX) { formatFixAge(fixs, sizeof(fixs), fa); hasFix = true; }
+      }
+      const char* st = !gps_state ? "off" : (period == 0 ? "on" : (nmea != NULL && nmea->isActive() ? "act" : "zzz"));
+      char grid[8] = "";
+      if (hasFix) watchMaidenhead(grid, nmea->getLatitude(), nmea->getLongitude());
+      snprintf(tmp, sizeof(tmp), "GPS %s %s", st, grid);
+      watchRow(display, 0, tmp);
+      if (nmea == NULL) { watchRow(display, 1, "no GPS"); return 5000; }
+      snprintf(tmp, sizeof(tmp), "%s s%d", fixs, (int)nmea->satellitesCount());
+      watchRow(display, 1, tmp);
+      if (hasFix) {
+        snprintf(tmp, sizeof(tmp), "%.4f", nmea->getLatitude() / 1000000.);
+        watchRow(display, 2, tmp);
+        snprintf(tmp, sizeof(tmp), "%.4f", nmea->getLongitude() / 1000000.);
+        watchRow(display, 3, tmp);
+      } else {
+        display.setColor(UIColor::secondary_txt);
+        watchRow(display, 3, gps_state ? "searching" : "hold=on");
+      }
+      return 5000;
+    }
+#endif
+    if (_page == HomePage::RECENT) {
+      int row = 0;
+      for (int i = 0, k = recent_next_idx; i < UI_RECENT_LIST_SIZE && row < 4; i++, k = (k + 1) % UI_RECENT_LIST_SIZE) {
+        auto a = &recent[k];
+        if (a->name[0] == 0) continue;
+        char age[12], nm[sizeof(a->name)];
+        watchFormatAge(age, sizeof(age), (int)(_rtc->getCurrentTime() - a->recv_timestamp));
+        display.translateUTF8ToBlocks(nm, a->name, sizeof(nm));
+        int aw = display.getTextWidth(age);
+        display.drawTextEllipsized(0, row * 8, display.width() - aw - 3, nm);
+        display.drawTextRightAlign(display.width() - 1, row * 8, age);
+        row++;
+      }
+      if (row == 0) watchRow(display, 1, "no adverts");
+      return 5000;
+    }
+    if (_page == HomePage::RADIO) {
+      snprintf(tmp, sizeof(tmp), "%06.2f", _node_prefs->freq); watchRow(display, 0, tmp);
+      snprintf(tmp, sizeof(tmp), "SF%d CR%d", _node_prefs->sf, _node_prefs->cr); watchRow(display, 1, tmp);
+      snprintf(tmp, sizeof(tmp), "BW%.1f", _node_prefs->bw); watchRow(display, 2, tmp);
+      snprintf(tmp, sizeof(tmp), "%ddBm N%d", _node_prefs->tx_power_dbm, radio_driver.getNoiseFloor()); watchRow(display, 3, tmp);
+      return 5000;
+    }
+#ifdef BLE_PIN_CODE
+    if (_page == HomePage::BLUETOOTH) {
+      watchRow(display, 0, "Bluetooth");
+      watchRow(display, 1, _task->isBluetoothEnabled() ? "ON" : "OFF");
+      snprintf(tmp, sizeof(tmp), "PIN %06lu", (unsigned long)_task->getBLEPin());
+      display.setColor(UIColor::secondary_txt);
+      watchRow(display, 2, tmp);
+      watchRow(display, 3, "hold=flip");
+      return 5000;
+    }
+#endif
+    if (_page == HomePage::ADVERT) {
+      watchRow(display, 0, "Advert");
+      display.setColor(UIColor::secondary_txt);
+      watchRow(display, 1, "sends a LoRa");
+      watchRow(display, 2, "packet");
+      watchRow(display, 3, "hold=send");
+      return 5000;
+    }
+#ifndef UI_NO_HIBERNATE
+    if (_page == HomePage::SHUTDOWN) {
+      if (_shutdown_init) { display.setColor(UIColor::warning_txt); watchRow(display, 1, "hibernating"); }
+      else { watchRow(display, 0, "Power off"); display.setColor(UIColor::secondary_txt); watchRow(display, 2, "hold=off"); }
+      return 5000;
+    }
+#endif
+    return 5000;
+  }
+
   int render(DisplayDriver& display) override {
+    if (watchSmall(display)) return renderSmall(display);
     display.setColor(UIColor::title_bkg);
     display.fillRect(0, 0, display.width(), 12);
     char tmp[80];
@@ -869,13 +1057,13 @@ public:
     }
     if (c == KEY_ENTER && (_page == HomePage::MESSAGES || _page == HomePage::FIRST)) {
       _task->clearUnread();
-      _task->showAlert("Unread cleared", 800);
+      _task->showAlert("Cleared", 800);
       return true;
     }
     if (c == KEY_NEXT || c == KEY_RIGHT) {
       _page = (_page + 1) % HomePage::Count;
       if (_page == HomePage::RECENT) {
-        _task->showAlert("Recent adverts", 800);
+        _task->showAlert("Recent", 800);
       }
 #if UI_DISCOVER_SCREEN
       if (_page == HomePage::DISCOVERY) {
@@ -905,9 +1093,9 @@ public:
       }
       if (pkt) {
         _task->getMesh()->sendZeroHop(pkt);
-        _task->showAlert("Advert sent!", 1000);
+        _task->showAlert("Sent!", 1000);
       } else {
-        _task->showAlert("Advert failed..", 1000);
+        _task->showAlert("Failed", 1000);
       }
       return true;
     }
@@ -984,6 +1172,23 @@ public:
   }
 
   int render(DisplayDriver& display) override {
+    if (watchSmall(display)) {
+      auto q = &unread[head];
+      display.setTextSize(1);
+      char age[12], tmp[16];
+      watchFormatAge(age, sizeof(age), (int)(_rtc->getCurrentTime() - q->timestamp));
+      snprintf(tmp, sizeof(tmp), "%d|%s", num_unread, age);
+      int aw = display.getTextWidth(tmp);
+      char fo[sizeof(q->origin)];
+      display.translateUTF8ToBlocks(fo, q->origin, sizeof(fo));
+      display.setColor(UIColor::warning_txt);
+      display.drawTextEllipsized(0, 0, display.width() - aw - 3, fo);
+      display.setColor(UIColor::secondary_txt);
+      display.drawTextRightAlign(display.width() - 1, 0, tmp);
+      display.setColor(UIColor::primary_txt);
+      watchMsgRows(display, q->msg, 1, 3);
+      return 2500;
+    }
     char tmp[16];
     display.setCursor(0, 0);
     display.setTextSize(1);
@@ -1473,11 +1678,24 @@ void UITask::loop() {
       _display->startFrame();
       _display->setTextSize(1);
       _display->setColor(UIColor::primary_txt);
+      if (watchSmall(*_display)) {
+        // PIN as two 3-digit rows at size 2 (36 px wide each), labels to the right
+        char a[4] = { pin[0], pin[1], pin[2], 0 }, b[4] = { pin[3], pin[4], pin[5], 0 };
+        _display->setColor(UIColor::warning_txt);
+        _display->setTextSize(2);
+        _display->setCursor(2, 0);  _display->print(a);
+        _display->setCursor(2, 16); _display->print(b);
+        _display->setTextSize(1);
+        _display->setColor(UIColor::primary_txt);
+        _display->setCursor(42, 4);  _display->print("PIN");
+        _display->setCursor(42, 20); _display->print("pair");
+      } else {
       _display->drawTextCentered(_display->width() / 2, 4, "Bluetooth pairing");
       _display->drawTextCentered(_display->width() / 2, 16, "enter PIN on phone:");
       _display->setTextSize(2);
       _display->setColor(UIColor::warning_txt);
       _display->drawTextCentered(_display->width() / 2, 34, pin);
+      }
       _display->endFrame();
       _pairing_shown = true;
       _next_refresh = millis() + 1000;
@@ -1495,13 +1713,15 @@ void UITask::loop() {
       int delay_millis = curr->render(*_display);
       if (millis() < _alert_expiry) {  // render alert popup
         _display->setTextSize(1);
-        int y = _display->height() / 3;
-        int p = _display->height() / 32;
+        bool small = watchSmall(*_display);
+        int y = small ? 9 : _display->height() / 3;
+        int p = small ? 0 : _display->height() / 32;
+        int bh = small ? 14 : y;
         _display->setColor(UIColor::popup_bkg);
-        _display->fillRect(p, y, _display->width() - p*2, y);
+        _display->fillRect(p, y, _display->width() - p*2, bh);
         _display->setColor(UIColor::popup_txt);  // draw box border
-        _display->drawRect(p, y, _display->width() - p*2, y);
-        _display->drawTextCentered(_display->width() / 2, y + p*3, _alert);
+        _display->drawRect(p, y, _display->width() - p*2, bh);
+        _display->drawTextCentered(_display->width() / 2, small ? y + 3 : y + p*3, _alert);
         _next_refresh = _alert_expiry;   // will need refresh when alert is dismissed
       } else {
         _next_refresh = millis() + delay_millis;
@@ -1542,10 +1762,10 @@ void UITask::loop() {
       if(!board.isExternalPowered()) {
         if (_display != NULL) {
           _display->startFrame();
-          _display->setTextSize(2);
+          _display->setTextSize(watchSmall(*_display) ? 1 : 2);
           _display->setColor(UIColor::warning_txt);
-          _display->drawTextCentered(_display->width() / 2, 20, "Low Battery.");
-          _display->drawTextCentered(_display->width() / 2, 40, "Shutting Down!");
+          _display->drawTextCentered(_display->width() / 2, watchSmall(*_display) ? 6 : 20, "Low battery");
+          _display->drawTextCentered(_display->width() / 2, watchSmall(*_display) ? 18 : 40, "Shutdown");
           _display->endFrame();
           if (_display->isEink() == false) { delay(3000); }
         }
@@ -1649,7 +1869,7 @@ void UITask::toggleGPS() {
           notify(UIEventType::ack);
         }
         the_mesh->savePrefs();
-        showAlert(_node_prefs->getGpsPrefs()->isGpsEnabled() ? "GPS: Enabled" : "GPS: Disabled", 800);
+        showAlert(_node_prefs->getGpsPrefs()->isGpsEnabled() ? "GPS on" : "GPS off", 800);
         _next_refresh = 0;
         break;
       }
@@ -1677,12 +1897,12 @@ void UITask::toggleBuzzer() {
     }
     _node_prefs->buzzer_quiet = buzzer.isQuiet();
     the_mesh->savePrefs();
-    showAlert(buzzer.isQuiet() ? "Buzzer: OFF" : "Buzzer: ON", 800);
+    showAlert(buzzer.isQuiet() ? "Buzz off" : "Buzz on", 800);
     _next_refresh = 0;  // trigger refresh
   #elif defined(WATCH_MOTOR_PIN)
     _node_prefs->buzzer_quiet = !_node_prefs->buzzer_quiet;
     the_mesh->savePrefs();
-    showAlert(_node_prefs->buzzer_quiet ? "Vibrate: OFF" : "Vibrate: ON", 1000);
+    showAlert(_node_prefs->buzzer_quiet ? "Vib off" : "Vib on", 1000);
     if (!_node_prefs->buzzer_quiet) buzz(1);
     _next_refresh = 0;
   #endif

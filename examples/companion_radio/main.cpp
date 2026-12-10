@@ -165,7 +165,7 @@ void setup() {
   #ifdef ST7789
     disp->setTextSize(2);
   #endif
-    disp->drawTextCentered(disp->width() / 2, 28, "Loading...");
+    disp->drawTextCentered(disp->width() / 2, disp->height() / 2 - 4, "Loading...");
     disp->endFrame();
   }
 #endif
