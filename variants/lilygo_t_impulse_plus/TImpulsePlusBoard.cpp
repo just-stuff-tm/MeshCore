@@ -27,7 +27,9 @@ void TImpulsePlusBoard::begin() {
   analogReadResolution(12); // Can be 8, 10, 12 or 14
 
   // configure user button
-  pinMode(TTP223_KEY, INPUT_PULLDOWN);
+  // TTP223 output is push-pull, active LOW (idle HIGH): no pull resistor, or it
+  // wastes current through a pull-down while idle
+  pinMode(TTP223_KEY, INPUT);
 
   #if defined(PIN_WIRE_SDA) && defined(PIN_WIRE_SCL)
     Wire.setPins(PIN_WIRE_SDA, PIN_WIRE_SCL);
