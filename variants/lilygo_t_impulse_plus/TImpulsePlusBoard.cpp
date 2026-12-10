@@ -45,6 +45,7 @@ void TImpulsePlusBoard::begin() {
 
 // ---- SGM41562 charger (own I2C bus: the OLED is on P0.20/P0.15, the charger on P1.08/P0.11) ----
 #define SGM_ADDR   0x03
+#define SGM_REG00  0x00   // input voltage / current limit (0x9F = 4.6 V, 500 mA = power-on default)
 #define SGM_REG01  0x01   // CEB (bit3) = 1 -> charge disabled (power-on default!)
 #define SGM_REG05  0x05   // WATCHDOG[1:0] (bits 6:5), power-on default 160 s
 #define SGM_REG08  0x08   // CHG_STAT (4:3), PG_STAT (1)
@@ -91,6 +92,11 @@ void TImpulsePlusBoard::chargerService(bool force) {
   // Same values LilyGO's own driver writes at init (REG05 0x1A, REG01 0xA4), but only when needed:
   // watchdog off (any write also restarts it, and a plug-in event re-arms it to 40 s), charging on.
   uint8_t v;
+  // REG00: input current limit 500 mA (LilyGO: "USB charge 5V 500mA"), input voltage limit 4.6 V.
+  // That is the power-on value, so this only repairs a charger left in another state. The battery
+  // charge current (REG02) stays at its 128 mA default: 0.64C for the 200 mAh cell, and the
+  // 500 mA input limit has to feed the system as well.
+  if (sgmRead(SGM_REG00, v) && v != 0x9F) sgmWrite(SGM_REG00, 0x9F);
   if (sgmRead(SGM_REG05, v) && (v & 0x60)) sgmWrite(SGM_REG05, 0x1A);
   if (sgmRead(SGM_REG01, v) && (v & 0x08)) sgmWrite(SGM_REG01, 0xA4);
 }
