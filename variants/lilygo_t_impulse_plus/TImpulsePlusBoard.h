@@ -12,6 +12,8 @@ protected:
   bool _chg_ok = false;
   bool _chg_pg = false;
   uint8_t _chg_state = 0;
+  uint8_t _chg_id = 0xFF;
+  bool _hv_mode = false;
   unsigned long _chg_next = 0;
 
 public:
@@ -57,6 +59,8 @@ public:
   // 0 = charger not answering, 1 = not charging, 2 = pre-charge, 3 = charging, 4 = charge done
   uint8_t getChargeState() const { return _chg_state; }
   bool isChargerInputGood() const { return _chg_pg; }   // charger sees valid VBUS
+  bool isHighVoltageMode() const { return _hv_mode; }   // nRF52840 REG0 in use (VDDH supplied)
+  uint8_t getChargerId() const { return _chg_id; }   // REG0B: 0x04 = SGM41562, 0xFF = unknown
 
   const char* getManufacturerName() const override {
     return "LilyGo T-Impulse-Plus";

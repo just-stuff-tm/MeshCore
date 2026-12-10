@@ -1601,10 +1601,10 @@ void UITask::loop() {
     last_lvl = lvl;
     if (millis() < 300000UL && millis() >= next_log) {
       next_log = millis() + 3000;
-      Serial.printf("[tip] up=%lus on=%d touch=%d edges=%lu batt=%umV usb=%d chg=%d pg=%d ble=%d msgs=%d\r\n",
+      Serial.printf("[tip] up=%lus on=%d touch=%d edges=%lu batt=%umV usb=%d chg=%d pg=%d id=%02X hv=%d ble=%d msgs=%d\r\n",
         (unsigned long)(millis() / 1000), _display ? (int)_display->isOn() : -1, lvl,
         (unsigned long)edges, (unsigned)getBattMilliVolts(), (int)board.isExternalPowered(),
-        (int)board.getChargeState(), (int)board.isChargerInputGood(), (int)hasConnection(), getUnreadCount());
+        (int)board.getChargeState(), (int)board.isChargerInputGood(), (unsigned)board.getChargerId(), (int)board.isHighVoltageMode(), (int)hasConnection(), getUnreadCount());
 #if ENV_INCLUDE_GPS == 1
       { char dg[160]; dg[0] = 0; LocationProvider* l = sensors.getLocationProvider();
         if (l) l->formatDiagnostics(dg, sizeof(dg));
