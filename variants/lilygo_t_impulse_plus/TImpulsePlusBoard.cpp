@@ -4,12 +4,20 @@
 #include "TImpulsePlusBoard.h"
 
 void TImpulsePlusBoard::begin() {
+#if defined(WATCH_DIAG_NO_DCDC) || defined(WATCH_DIAG_NO_DCDC1)
+  NRF52Board::begin();       // diagnostic: stay on the LDOs (what LilyGO's own examples do)
+#else
   NRF52BoardDCDC::begin();   // REG1 DC/DC (DCC has its 10 uH inductor on this board)
+#endif
 
   // REG0 DC/DC: only does anything in high-voltage mode (VDDH supplied); the DCCH inductor
   // (L5, 10 uH) is fitted on the V1.x schematic, so enable it when the chip reports HV mode.
   _hv_mode = (NRF_POWER->MAINREGSTATUS & POWER_MAINREGSTATUS_MAINREGSTATUS_Msk) != 0;
+#if defined(WATCH_DIAG_NO_DCDC) || defined(WATCH_DIAG_NO_DCDC0)
+  if (false) {
+#else
   if (_hv_mode) {
+#endif
     uint8_t sd_enabled = 0;
     sd_softdevice_is_enabled(&sd_enabled);
     if (sd_enabled) sd_power_dcdc0_mode_set(NRF_POWER_DCDC_ENABLE);
@@ -88,6 +96,9 @@ void TImpulsePlusBoard::chargerBegin() {
 }
 
 void TImpulsePlusBoard::chargerService(bool force) {
+#ifdef WATCH_DIAG_NO_CHG
+  return;   // diagnostic: never touch the charger (it stays in its power-on default, charging disabled)
+#endif
   if (!force && (long)(millis() - _chg_next) < 0) return;
   _chg_next = millis() + 10000;
 
@@ -220,4 +231,25 @@ bool TImpulsePlusBoard::imuPoll() {
   if ((long)(now - _imu_quiet_until) < 0) return false;
   if (st & 0x08) { _imu_events++; return true; }
   return false;
+}
+
+void TImpulsePlusBoard::gpsQuiet(bool gps_on) {
+#if defined(WATCH_DIAG_NO_DCDC) || defined(WATCH_DIAG_NO_DCDC1)
+  return;   // diagnostic builds manage the regulators themselves
+#endif
+  static int8_t state = -1;
+  if (state == (gps_on ? 1 : 0)) return;
+  state = gps_on ? 1 : 0;
+  const bool en = !gps_on;
+  uint8_t sd_enabled = 0;
+  sd_softdevice_is_enabled(&sd_enabled);
+  if (sd_enabled) {
+    sd_power_dcdc_mode_set(en ? NRF_POWER_DCDC_ENABLE : NRF_POWER_DCDC_DISABLE);
+#if !defined(WATCH_DIAG_NO_DCDC0)
+    if (_hv_mode) sd_power_dcdc0_mode_set(en ? NRF_POWER_DCDC_ENABLE : NRF_POWER_DCDC_DISABLE);
+#endif
+  } else {
+    NRF_POWER->DCDCEN = en ? 1 : 0;
+    if (_hv_mode) NRF_POWER->DCDCEN0 = en ? 1 : 0;
+  }
 }

@@ -563,56 +563,35 @@ public:
       const bool motionSleep = gps_state && nmea->isMotionSleeping();
       const bool sleeping = gps_state && !motionSleep && period != 0 && !nmea->isActive();
       const bool hasFix = gps_state && !motionSleep && nmea->isValid();
-      char grid[8] = "";
-      if (hasFix) watchMaidenhead(grid, nmea->getLatitude(), nmea->getLongitude());
-      if (!gps_state) strcpy(tmp, "GPS off");
-      else if (motionSleep) strcpy(tmp, "GPS sleep");
-      else if (sleeping) strcpy(tmp, "GPS zzz");
-      else if (!hasFix) strcpy(tmp, "GPS no fix");
-      else if (sky.fixMode >= 2) snprintf(tmp, sizeof(tmp), "%uD %s", (unsigned)sky.fixMode, grid);
-      else snprintf(tmp, sizeof(tmp), "fix %s", grid);
-      watchRow(display, 0, tmp);
+      // Plain layout: satellites, then position (or "No fix"). The diagnostics go to the flash log.
       if (!gps_state) {
+        watchRow(display, 0, "GPS off");
         display.setColor(UIColor::secondary_txt);
         watchRow(display, 3, "hold=on");
         return 5000;
       }
-      if (motionSleep) {   // receiver off while the fob sits still; show the last fix, if any
+      if (motionSleep || sleeping) {   // receiver off: say so, show the last position if there is one
+        watchRow(display, 0, motionSleep ? "GPS sleep" : "GPS zzz");
         const LocationProvider::LastFix lf = nmea->getLastFix();
-        display.setColor(UIColor::secondary_txt);
-        watchRow(display, 1, "move=wake");
         if (lf.valid) {
           snprintf(tmp, sizeof(tmp), "%.4f", lf.latitude / 1000000.);
-          watchRow(display, 2, tmp);
+          watchRow(display, 1, tmp);
           snprintf(tmp, sizeof(tmp), "%.4f", lf.longitude / 1000000.);
-          watchRow(display, 3, tmp);
+          watchRow(display, 2, tmp);
         } else {
-          watchRow(display, 3, "no fix");
+          watchRow(display, 1, "No fix");
         }
         return 5000;
       }
-      snprintf(tmp, sizeof(tmp), "view%u u%u", (unsigned)sky.inView, (unsigned)sky.used);
-      watchRow(display, 1, tmp);
+      snprintf(tmp, sizeof(tmp), "Sats %u/%u", (unsigned)sky.used, (unsigned)(sky.inView < sky.used ? sky.used : sky.inView));
+      watchRow(display, 0, tmp);
       if (hasFix) {
         snprintf(tmp, sizeof(tmp), "%.4f", nmea->getLatitude() / 1000000.);
-        watchRow(display, 2, tmp);
+        watchRow(display, 1, tmp);
         snprintf(tmp, sizeof(tmp), "%.4f", nmea->getLongitude() / 1000000.);
-        watchRow(display, 3, tmp);
-      } else {
-        if (sky.tracked > 0) snprintf(tmp, sizeof(tmp), "dB%u >30:%u", (unsigned)sky.bestSnr, (unsigned)sky.strong);
-        else strcpy(tmp, "dB-- >30:0");
         watchRow(display, 2, tmp);
-        display.setColor(UIColor::secondary_txt);
-        char dg[160]; unsigned long ub = 0;
-        dg[0] = 0; nmea->formatDiagnostics(dg, sizeof(dg));
-        const char* p = strstr(dg, "ub:");
-        if (p) ub = strtoul(p + 3, NULL, 10);
-        if (sleeping) strcpy(tmp, "searching");                    // between duty-cycle windows
-        else if (ub == 0) strcpy(tmp, "NO DATA");                  // module silent: wiring/power
-        else if (ub < 100000UL) snprintf(tmp, sizeof(tmp), "rx %lu", ub);
-        else if (ub < 10000000UL) snprintf(tmp, sizeof(tmp), "rx %luk", ub / 1000UL);
-        else snprintf(tmp, sizeof(tmp), "rx %luM", ub / 1000000UL);
-        watchRow(display, 3, tmp);
+      } else {
+        watchRow(display, 1, "No fix");
       }
       return 5000;
     }
@@ -1634,6 +1613,9 @@ bool UITask::isButtonPressed() const {
 
 void UITask::loop() {
   char c = 0;
+#ifdef WATCH_DIAG_NO_OLED
+  if (_display != NULL && _display->isOn()) _display->turnOff(true);   // diagnostic: OLED always off
+#endif
 #ifdef TIMPULSE_BOOTLOG
   {  // diagnostic build only: USB log for the first 5 minutes (would disturb the USB companion protocol)
     static unsigned long next_log = 0; static int last_lvl = -1; static uint32_t edges = 0;
@@ -2041,6 +2023,11 @@ void UITask::lockButtons(bool lock) {
 #ifdef WATCH_HAS_ICM20948
 void UITask::motionLoop() {
   const unsigned long now = millis();
+#if ENV_INCLUDE_GPS == 1
+  if (_sensors != NULL && _sensors->getLocationProvider() != NULL) {
+    board.gpsQuiet(_sensors->getLocationProvider()->isActive());   // DC/DC off while the GPS listens
+  }
+#endif
   const bool moved = board.imuPoll();
   if (!board.imuPresent()) return;   // no IMU (other board revision): no motion features
 
@@ -2071,6 +2058,9 @@ void UITask::motionLoop() {
   // GPS sleep: conservative. Only after >= 10 min of uptime, >= 5 min of stillness, a first fix
   // already obtained (so ephemeris is in), and not in the middle of an acquisition that has
   // no valid fix yet.
+#ifdef WATCH_DIAG_GPS_STAY
+  loc = NULL;   // diagnostic: never GPS-sleep
+#endif
   if (loc != NULL && !loc->isMotionSleeping() && now >= WATCH_GPS_SLEEP_BOOT_GRACE_MS &&
       (unsigned long)(now - _still_since) >= WATCH_GPS_STILL_SLEEP_MS &&
       getGPSState() && loc->hasValidFix() && (!loc->isActive() || loc->isValid())) {

@@ -29,6 +29,9 @@ static void fname(char* out, uint8_t i) { out[0] = '/'; out[1] = 'g'; out[2] = '
 static void gpsLogInit() {
   if (g_init) return;
   g_init = true;
+#ifdef TIMPULSE_BOOTLOG
+  Serial.printf("[gl] init qspi=%d\r\n", (int)QSPIFlash._qspi_initialized);
+#endif
   if (!QSPIFlash._qspi_initialized) return;
   g_ok = true;
   uint32_t best_seq = 0; int best_file = -1; uint16_t best_count = 0; bool best_torn = false;
@@ -64,12 +67,21 @@ static void writeBatch(const GpsLogRec* recs, uint8_t n) {
       QSPIFlash.remove(fn);
       g_cur_count = 0;
     }
-    uint8_t room = GL_PER_FILE - g_cur_count;
-    uint8_t take = (n - done) < room ? (n - done) : room;
+    uint16_t room = GL_PER_FILE - g_cur_count;
+    uint16_t take = (n - done) < room ? (n - done) : room;
     char fn[8]; fname(fn, g_cur);
+#ifdef TIMPULSE_BOOTLOG
+    Serial.printf("[gl] open %s\r\n", fn);
+#endif
     Adafruit_LittleFS_Namespace::File f = QSPIFlash.open(fn, Adafruit_LittleFS_Namespace::FILE_O_WRITE);
     if (!f) return;                                       // drop the batch rather than block
+#ifdef TIMPULSE_BOOTLOG
+    Serial.printf("[gl] write %u\r\n", take);
+#endif
     f.write((const uint8_t*)&recs[done], (size_t)take * GL_REC_SIZE);
+#ifdef TIMPULSE_BOOTLOG
+    Serial.printf("[gl] close\r\n");
+#endif
     f.close();
     g_cur_count += take;
     done += take;
@@ -79,7 +91,14 @@ static void writeBatch(const GpsLogRec* recs, uint8_t n) {
 void gpsLogFlush() {
   gpsLogInit();
   if (!g_ok || g_npending == 0) { g_npending = 0; return; }
+#ifdef TIMPULSE_BOOTLOG
+  Serial.printf("[gl] flush %u recs cur=%u cnt=%u\r\n", g_npending, g_cur, g_cur_count);
+  unsigned long t0 = millis();
+#endif
   writeBatch(g_pending, g_npending);
+#ifdef TIMPULSE_BOOTLOG
+  Serial.printf("[gl] flushed in %lu ms\r\n", millis() - t0);
+#endif
   g_npending = 0;
 }
 
@@ -137,6 +156,9 @@ bool gpsLogClear() {
 
 bool gpsLogHandleLine(const char* line, Print& out) {
   if (strncmp(line, "gpslog", 6) != 0) return false;
+#ifdef TIMPULSE_BOOTLOG
+  Serial.printf("[gl] cmd '%s'\r\n", line);
+#endif
   const char* a = line + 6;
   while (*a == ' ') a++;
   if (*a == 0) gpsLogDump(out);

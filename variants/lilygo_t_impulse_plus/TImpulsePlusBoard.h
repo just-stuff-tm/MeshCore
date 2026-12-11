@@ -65,6 +65,10 @@ public:
   bool imuPoll();                            // true once per motion event (cheap: reads the INT pin)
   bool imuPresent() const { return _imu_ok; }
   uint32_t imuEvents() const { return _imu_events; }
+  // nRF52840 DC/DC converters (REG1, and REG0 in high-voltage mode) radiate into the GPS L1 band on
+  // this board: with them on the MIA-M10Q hears 0-1 satellites, with them off 12 in seconds. So they
+  // run only while the GPS receiver is off.
+  void gpsQuiet(bool gps_on);
   void chargerService(bool force = false);   // call often; rate-limits itself to every 10 s
   // 0 = charger not answering, 1 = not charging, 2 = pre-charge, 3 = charging, 4 = charge done
   uint8_t getChargeState() const { return _chg_state; }

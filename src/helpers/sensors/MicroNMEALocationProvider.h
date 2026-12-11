@@ -170,6 +170,11 @@ class MicroNMEALocationProvider : public LocationProvider {
 
     void finishPeriodicAcquisition() {
         if (_firstFixInWindow == 0) fixStatsMiss();
+#ifdef WATCH_DIAG_GPS_STAY
+        _acquiringPeriodically = false;   // diagnostic: keep the receiver on after the window closes
+        _nextAcquisition = millis() + _gpsPeriodSeconds * 1000UL;
+        return;
+#endif
         _driver->stop();
         nmea.clear();      // the parser keeps the last time as valid otherwise
         time_valid = 0;

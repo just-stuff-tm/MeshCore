@@ -113,6 +113,9 @@ void RadioLibWrapper::startRecv() {
   #if defined(USE_LR2021)
   _radio->standby(); // without this LR2021 can throw -706 when calling startReceive after hardware CAD when side detectors are enabled
   #endif
+#ifdef WATCH_DIAG_RADIO_OFF
+  _radio->sleep(); state = STATE_RX; return;   // diagnostic: keep the SX1262 asleep
+#endif
   int err = _radio->startReceive();
   if (err == RADIOLIB_ERR_NONE) {
     state = STATE_RX;
@@ -152,6 +155,9 @@ int RadioLibWrapper::recvRaw(uint8_t* bytes, int sz) {
   }
 
   if (state != STATE_RX) {
+#ifdef WATCH_DIAG_RADIO_OFF
+    _radio->sleep(); state = STATE_RX; return len;
+#endif
     int err = _radio->startReceive();
     if (err == RADIOLIB_ERR_NONE) {
       state = STATE_RX;
