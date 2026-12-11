@@ -79,6 +79,63 @@ class MicroNMEALocationProvider : public LocationProvider {
             _gsa_ms = millis();
         }
     }
+    // GSV: one slot per constellation talker (GP, GL, GA, GB/BD, GQ, other). A cycle of parts is
+    // gathered in the "work" fields and published when its last part arrives.
+    struct GsvSlot {
+        uint8_t inView = 0, best = 0, strong = 0, tracked = 0;
+        uint8_t wBest = 0, wStrong = 0, wTracked = 0;
+        unsigned long ms = 0;   // when the last complete cycle was published
+    };
+    GsvSlot _gsv[6];
+    unsigned long _gga_ms = 0;
+    uint8_t _gga_used = 0;
+
+    static bool isGsv(const char* id) {
+        const size_t n = strlen(id);
+        return n >= 3 && strcmp(id + n - 3, "GSV") == 0;
+    }
+    static int gsvSlot(const char* s) {   // s = "$GPGSV,..."
+        if (s[1] == 'B' && s[2] == 'D') return 3;
+        if (s[1] != 'G') return 5;
+        switch (s[2]) { case 'P': return 0; case 'L': return 1; case 'A': return 2; case 'B': return 3; case 'Q': return 4; }
+        return 5;
+    }
+    static const char* nextField(const char* s) {   // start of the next field, or NULL at the end
+        s = strchr(s, ',');
+        return s != NULL ? s + 1 : NULL;
+    }
+    // $--GSV,<parts>,<part>,<in view>,{<prn>,<elev>,<az>,<snr>}x(1..4)[,<signal id>]*hh
+    void parseGsv(const char* s) {
+        GsvSlot& g = _gsv[gsvSlot(s)];
+        const char* f = nextField(s); if (f == NULL) return;
+        const int parts = atoi(f);
+        f = nextField(f); if (f == NULL) return;
+        const int part = atoi(f);
+        f = nextField(f); if (f == NULL) return;
+        const int inView = atoi(f);
+        if (parts < 1 || part < 1 || part > parts || inView < 0 || inView > 99) return;
+        if (part == 1) { g.wBest = 0; g.wStrong = 0; g.wTracked = 0; }
+        for (int i = 0; i < 4; i++) {
+            const char* prn = nextField(f); if (prn == NULL) break;
+            const char* el = nextField(prn); if (el == NULL) break;
+            const char* az = nextField(el); if (az == NULL) break;
+            const char* snr = nextField(az); if (snr == NULL) break;
+            f = snr;
+            if (*prn == ',' || *prn == '*') break;   // empty slot (or a trailing signal id)
+            if (*snr >= '0' && *snr <= '9') {
+                const int v = atoi(snr);
+                if (v > 0 && v < 100) {
+                    g.wTracked++;
+                    if (v >= 30) g.wStrong++;
+                    if (v > g.wBest) g.wBest = (uint8_t)v;
+                }
+            }
+        }
+        if (part == parts) {
+            g.inView = (uint8_t)inView; g.best = g.wBest; g.strong = g.wStrong; g.tracked = g.wTracked;
+            g.ms = millis();
+        }
+    }
     // 0 (unknown) if the receiver does not send GSA, or sent none recently
     uint8_t currentFixMode() const {
         return (_gsa_fix_mode != 0 && (uint32_t)(millis() - _gsa_ms) <= 2000) ? _gsa_fix_mode : 0;
@@ -316,6 +373,18 @@ public:
         _last_time_sync = millis();
         return true;
     }
+    bool getSkyView(SkyView& out) override {
+        out = SkyView();
+        const unsigned long now = millis();
+        for (const GsvSlot& g : _gsv) {
+            if (g.ms == 0 || (uint32_t)(now - g.ms) > 5000) continue;
+            out.inView += g.inView; out.strong += g.strong; out.tracked += g.tracked;
+            if (g.best > out.bestSnr) out.bestSnr = g.best;
+        }
+        if (_gga_ms != 0 && (uint32_t)(now - _gga_ms) <= 5000) out.used = _gga_used;
+        out.fixMode = currentFixMode();
+        return true;
+    }
     long satellitesCount() override {
         return _lastFix.valid ? _lastFix.satellites : nmea.getNumSatellites();
     }
@@ -394,6 +463,8 @@ public:
 
                     const char* messageId = nmea.getMessageID();
                     if (isGsa(messageId)) parseGsa(nmea.getSentence());
+                    else if (isGsv(messageId)) parseGsv(nmea.getSentence());
+                    else if (strcmp(messageId, "GGA") == 0) { _gga_used = nmea.getNumSatellites(); _gga_ms = millis(); }
 #ifdef GPS_GUARD
                     if (parsed && !nmea.isValid() &&
                         (strcmp(messageId, "GGA") == 0 || strcmp(messageId, "RMC") == 0)) {
