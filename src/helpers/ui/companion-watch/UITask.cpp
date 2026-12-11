@@ -542,21 +542,30 @@ public:
     }
 #if ENV_INCLUDE_GPS == 1
     if (_page == HomePage::GPS) {
+      // 10 x 4 rows: fix state (+grid) / in view + used / best C/N0 + count >= 30 dB-Hz (or lat) /
+      // bytes heard (or lon)
       LocationProvider* nmea = sensors.getLocationProvider();
       bool gps_state = _task->getGPSState();
       uint32_t period = nmea != NULL ? nmea->getGpsPeriod() : 0;
-      bool hasFix = false; char fixs[12] = "no fix";
-      if (nmea != NULL) {
-        uint32_t fa = nmea->getLastFixAge();
-        if (fa != UINT32_MAX) { formatFixAge(fixs, sizeof(fixs), fa); hasFix = true; }
-      }
-      const char* st = !gps_state ? "off" : (period == 0 ? "on" : (nmea != NULL && nmea->isActive() ? "act" : "zzz"));
+      if (nmea == NULL) { watchRow(display, 0, "GPS"); watchRow(display, 1, "no GPS"); return 5000; }
+      LocationProvider::SkyView sky;
+      nmea->getSkyView(sky);
+      const bool sleeping = gps_state && period != 0 && !nmea->isActive();
+      const bool hasFix = gps_state && nmea->isValid();
       char grid[8] = "";
       if (hasFix) watchMaidenhead(grid, nmea->getLatitude(), nmea->getLongitude());
-      snprintf(tmp, sizeof(tmp), "GPS %s %s", st, grid);
+      if (!gps_state) strcpy(tmp, "GPS off");
+      else if (sleeping) strcpy(tmp, "GPS zzz");
+      else if (!hasFix) strcpy(tmp, "GPS no fix");
+      else if (sky.fixMode >= 2) snprintf(tmp, sizeof(tmp), "%uD %s", (unsigned)sky.fixMode, grid);
+      else snprintf(tmp, sizeof(tmp), "fix %s", grid);
       watchRow(display, 0, tmp);
-      if (nmea == NULL) { watchRow(display, 1, "no GPS"); return 5000; }
-      snprintf(tmp, sizeof(tmp), "%s s%d", fixs, (int)nmea->satellitesCount());
+      if (!gps_state) {
+        display.setColor(UIColor::secondary_txt);
+        watchRow(display, 3, "hold=on");
+        return 5000;
+      }
+      snprintf(tmp, sizeof(tmp), "view%u u%u", (unsigned)sky.inView, (unsigned)sky.used);
       watchRow(display, 1, tmp);
       if (hasFix) {
         snprintf(tmp, sizeof(tmp), "%.4f", nmea->getLatitude() / 1000000.);
@@ -564,19 +573,20 @@ public:
         snprintf(tmp, sizeof(tmp), "%.4f", nmea->getLongitude() / 1000000.);
         watchRow(display, 3, tmp);
       } else {
+        if (sky.tracked > 0) snprintf(tmp, sizeof(tmp), "dB%u >30:%u", (unsigned)sky.bestSnr, (unsigned)sky.strong);
+        else strcpy(tmp, "dB-- >30:0");
+        watchRow(display, 2, tmp);
         display.setColor(UIColor::secondary_txt);
-        if (!gps_state) {
-          watchRow(display, 3, "hold=on");
-        } else {
-          char dg[160]; unsigned long ub = 0;
-          dg[0] = 0; nmea->formatDiagnostics(dg, sizeof(dg));
-          const char* p = strstr(dg, "ub:");
-          if (p) ub = strtoul(p + 3, NULL, 10);
-          if (!nmea->isActive()) strcpy(tmp, "searching");        // between duty-cycle windows
-          else if (ub == 0) strcpy(tmp, "NO DATA");               // module silent: wiring/power
-          else snprintf(tmp, sizeof(tmp), "rx %lu", ub);          // bytes heard, still no fix
-          watchRow(display, 3, tmp);
-        }
+        char dg[160]; unsigned long ub = 0;
+        dg[0] = 0; nmea->formatDiagnostics(dg, sizeof(dg));
+        const char* p = strstr(dg, "ub:");
+        if (p) ub = strtoul(p + 3, NULL, 10);
+        if (sleeping) strcpy(tmp, "searching");                    // between duty-cycle windows
+        else if (ub == 0) strcpy(tmp, "NO DATA");                  // module silent: wiring/power
+        else if (ub < 100000UL) snprintf(tmp, sizeof(tmp), "rx %lu", ub);
+        else if (ub < 10000000UL) snprintf(tmp, sizeof(tmp), "rx %luk", ub / 1000UL);
+        else snprintf(tmp, sizeof(tmp), "rx %luM", ub / 1000000UL);
+        watchRow(display, 3, tmp);
       }
       return 5000;
     }
@@ -1621,7 +1631,9 @@ void UITask::loop() {
 #if ENV_INCLUDE_GPS == 1
       { char dg[160]; dg[0] = 0; LocationProvider* l = sensors.getLocationProvider();
         if (l) l->formatDiagnostics(dg, sizeof(dg));
-        Serial.printf("[gps] on=%d %s\r\n", getGPSState() ? 1 : 0, dg); }
+        LocationProvider::SkyView sv; if (l) l->getSkyView(sv);
+        Serial.printf("[gps] on=%d view=%u used=%u best=%u ge30=%u trk=%u %s\r\n", getGPSState() ? 1 : 0,
+          (unsigned)sv.inView, (unsigned)sv.used, (unsigned)sv.bestSnr, (unsigned)sv.strong, (unsigned)sv.tracked, dg); }
 #endif
     }
   }

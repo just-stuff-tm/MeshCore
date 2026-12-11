@@ -21,6 +21,16 @@ public:
         uint8_t fixMode = 0;            // from GSA: 2 = 2D, 3 = 3D, 0 = unknown
     };
 
+    // satellites the receiver reports now (GSV/GGA/GSA), all zero once its data is over 5 s old
+    struct SkyView {
+        uint8_t inView = 0;     // satellites in view, all constellations (GSV)
+        uint8_t used = 0;       // satellites used in the solution (GGA)
+        uint8_t bestSnr = 0;    // strongest C/N0 in dB-Hz (GSV)
+        uint8_t strong = 0;     // satellites at or above 30 dB-Hz
+        uint8_t tracked = 0;    // satellites with any C/N0 reported
+        uint8_t fixMode = 0;    // from GSA: 1 none, 2 2D, 3 3D, 0 unknown
+    };
+
     struct FixStats {
         uint32_t lastTtffMs = 0; //time to first fix in ms
         uint32_t maxTtffMs = 0;
@@ -54,6 +64,7 @@ public:
     virtual long getLongitude() = 0;
     virtual long getAltitude() = 0;
     virtual long satellitesCount() = 0;
+    virtual bool getSkyView(SkyView& out) { out = SkyView(); return false; }   // false: not supported
     virtual bool isValid() = 0;                       // current fix is valid
     virtual bool hasValidFix() { return getLastFix().valid || isValid(); }  // a valid fix was obtained at some point
     virtual LastFix getLastFix() const { return _lastFix; }  // snapshot of the last valid fix
