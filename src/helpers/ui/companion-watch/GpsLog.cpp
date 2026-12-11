@@ -1,6 +1,7 @@
 #include "GpsLog.h"
 #include <string.h>
 #include "Trail.h"
+#include "target.h"
 
 #if defined(WATCH_GPSLOG) && defined(QSPIFLASH)
 #include <CustomLFS_QSPIFlash.h>
@@ -136,6 +137,7 @@ void gpsLogDump(Print& out) {
       while (f.read((uint8_t*)&r, GL_REC_SIZE) == GL_REC_SIZE) {
         if (csumOf(r) != r.csum) { bad++; continue; }
         printRec(out, r); total++;
+        if ((total & 63) == 0) board.wdtFeed();
       }
       f.close();
     }
@@ -156,6 +158,7 @@ bool gpsLogClear() {
 }
 
 bool gpsLogHandleLine(const char* line, Print& out) {
+  if (board.handleUsbLine(line, out)) return true;   // bootinfo / ver / uptime / wdt test
   if (strncmp(line, "gpslog", 6) != 0) return trail::handleLine(line, out);   // trail / compass commands
 #ifdef TIMPULSE_BOOTLOG
   Serial.printf("[gl] cmd '%s'\r\n", line);

@@ -2247,6 +2247,8 @@ void UITask::loop() {
         r.imu_events = (uint16_t)board.imuEvents();
 #endif
         if (board.isExternalPowered()) r.flags |= 0x80;
+        static bool first_rec = true;   // first record after boot: reset cause in the high nibble of fix
+        if (first_rec) { first_rec = false; r.fix_type |= (uint8_t)(board.resetCode() << 4); }
         gpsLogAdd(r);
       }
     }

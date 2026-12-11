@@ -709,6 +709,7 @@ static void dumpOne(Print& out, const TrailMeta& m) {
                      p.lat / 1e6, p.lon / 1e6, p.alt_m, p.spd_cms / 44.704f);
     if (p.crs_cdeg != 0xFFFF && n > 0 && n < (int)sizeof(line)) snprintf(line + n, sizeof(line) - n, "%.1f", p.crs_cdeg / 100.0f);
     out.print(line); out.print("\r\n");
+    board.wdtFeed();
   }
   f.close();
 }

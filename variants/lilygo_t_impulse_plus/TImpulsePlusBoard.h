@@ -23,10 +23,24 @@ protected:
   uint32_t _imu_events = 0;
   bool _mag_ok = false;
   void magBegin();
+  // nRF52840 hardware watchdog + reset bookkeeping (see TImpulsePlusBoard.cpp)
+  bool _wdt_on = false;
+  uint32_t _boot_count = 0;
+  void bootCountSave();
 
 public:
   TImpulsePlusBoard() : NRF52Board("T-Impulse-Plus_OTA") {}
   void begin();
+  // Hardware watchdog (WATCH_WDT_SECONDS, runs in sleep, pauses on the debugger). Started on the
+  // first loop() after setup() and fed every loop; long loops (USB dumps) call wdtFeed() themselves.
+  void loop() override;
+  void wdtFeed();
+  bool wdtRunning() const;
+  uint32_t resetReasRaw() const;             // RESETREAS captured at boot (then cleared)
+  uint8_t resetCode() const;                 // 1 power-on, 2 pin, 3 watchdog, 4 soft, 5 lockup, 6 wake, 7 debug
+  const char* resetName() const;
+  uint32_t bootCount() const { return _boot_count; }
+  bool handleUsbLine(const char* line, Print& out);   // bootinfo / ver / uptime / wdt test
 
 #if defined(P_LORA_TX_LED)
   void onBeforeTransmit() override {

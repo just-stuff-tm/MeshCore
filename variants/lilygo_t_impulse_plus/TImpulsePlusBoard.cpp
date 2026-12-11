@@ -2,8 +2,31 @@
 #include <Wire.h>
 
 #include "TImpulsePlusBoard.h"
+#include <InternalFileSystem.h>
+
+#ifndef WATCH_WDT_SECONDS
+  #define WATCH_WDT_SECONDS 15
+#endif
+#ifndef FIRMWARE_VERSION
+  #define FIRMWARE_VERSION "v1.19.0"
+#endif
+#ifndef FIRMWARE_BUILD_DATE
+  #define FIRMWARE_BUILD_DATE __DATE__
+#endif
+#ifndef WATCH_GIT_REV
+  #define WATCH_GIT_REV "dev"
+#endif
+
+// RESETREAS is sticky (accumulates until written 1 to clear), so grab it before anything else
+// runs and clear it, so the next boot sees only its own cause. SoftDevice is not enabled yet.
+static uint32_t s_resetreas = 0;
+static void __attribute__((constructor(101))) timpulse_reset_capture() {
+  s_resetreas = NRF_POWER->RESETREAS;
+  NRF_POWER->RESETREAS = 0xFFFFFFFF;
+}
 
 void TImpulsePlusBoard::begin() {
+  wdtFeed();   // a soft reset (reboot, DFU exit) leaves a running watchdog running: keep setup() alive
 #if defined(WATCH_DIAG_NO_DCDC) || defined(WATCH_DIAG_NO_DCDC1)
   NRF52Board::begin();       // diagnostic: stay on the LDOs (what LilyGO's own examples do)
 #else
@@ -317,4 +340,100 @@ bool TImpulsePlusBoard::accelRead(int16_t a[3]) {
   a[1] = (int16_t)((b[2] << 8) | b[3]);
   a[2] = (int16_t)((b[4] << 8) | b[5]);
   return true;
+}
+
+// ---- hardware watchdog + boot info ----
+bool TImpulsePlusBoard::wdtRunning() const { return (NRF_WDT->RUNSTATUS & 1) != 0; }
+
+void TImpulsePlusBoard::wdtFeed() {
+  if (wdtRunning()) NRF_WDT->RR[0] = WDT_RR_RR_Reload;
+}
+
+void TImpulsePlusBoard::loop() {
+  if (!_wdt_on) {
+    _wdt_on = true;
+#if WATCH_WDT_SECONDS > 0
+    if (!wdtRunning()) {   // after a soft reset it is still running with this same config
+      NRF_WDT->CONFIG = (WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos) | (WDT_CONFIG_HALT_Pause << WDT_CONFIG_HALT_Pos);
+      NRF_WDT->CRV = (uint32_t)WATCH_WDT_SECONDS * 32768UL - 1;
+      NRF_WDT->RREN = WDT_RREN_RR0_Msk;
+      NRF_WDT->TASKS_START = 1;
+    }
+#endif
+    bootCountSave();
+  }
+  wdtFeed();
+}
+
+void TImpulsePlusBoard::bootCountSave() {
+  using namespace Adafruit_LittleFS_Namespace;
+  struct { uint32_t magic, count, last_reas; } bc = { 0x42435431, 0, 0 };
+  InternalFS.begin();
+  File f = InternalFS.open("/bootcnt", FILE_O_READ);
+  if (f) {
+    if (f.read((uint8_t*)&bc, sizeof(bc)) != sizeof(bc) || bc.magic != 0x42435431) { bc.magic = 0x42435431; bc.count = 0; }
+    f.close();
+  }
+  bc.count++;
+  bc.last_reas = s_resetreas;
+  _boot_count = bc.count;
+  InternalFS.remove("/bootcnt");
+  f = InternalFS.open("/bootcnt", FILE_O_WRITE);
+  if (f) { f.write((const uint8_t*)&bc, sizeof(bc)); f.close(); }
+}
+
+uint32_t TImpulsePlusBoard::resetReasRaw() const { return s_resetreas; }
+
+uint8_t TImpulsePlusBoard::resetCode() const {
+  const uint32_t r = s_resetreas;
+  if (r & POWER_RESETREAS_DOG_Msk) return 3;
+  if (r & POWER_RESETREAS_LOCKUP_Msk) return 5;
+  if (r & POWER_RESETREAS_RESETPIN_Msk) return 2;
+  if (r & POWER_RESETREAS_SREQ_Msk) return 4;
+  if (r & (POWER_RESETREAS_OFF_Msk | POWER_RESETREAS_LPCOMP_Msk | POWER_RESETREAS_VBUS_Msk | POWER_RESETREAS_NFC_Msk)) return 6;
+  if (r & POWER_RESETREAS_DIF_Msk) return 7;
+  return 1;   // nothing set: power-on / brownout reset
+}
+
+const char* TImpulsePlusBoard::resetName() const {
+  static const char* const n[] = { "?", "POWER-ON/BROWNOUT", "PIN", "WATCHDOG", "SOFT", "LOCKUP", "WAKE", "DEBUG" };
+  return n[resetCode() & 7];
+}
+
+bool TImpulsePlusBoard::handleUsbLine(const char* line, Print& out) {
+  char b[160];
+  if (strcmp(line, "bootinfo") == 0) {
+    snprintf(b, sizeof(b), "BOOTINFO reason=%s resetreas=0x%08lX boots=%lu uptime=%lus wdt=%s(%ds)\r\n",
+             resetName(), (unsigned long)s_resetreas, (unsigned long)_boot_count, (unsigned long)(millis() / 1000UL),
+             wdtRunning() ? "on" : "off", (int)WATCH_WDT_SECONDS);
+    out.print(b);
+    const uint32_t v = NRF_FICR->INFO.VARIANT;
+    const uint32_t ro = NRF_UICR->REGOUT0 & UICR_REGOUT0_VOUT_Msk;
+    static const char* const rov[] = { "1.8", "2.1", "2.4", "2.7", "3.0", "3.3", "?", "1.8(default)" };
+    snprintf(b, sizeof(b), "HW part=%lx variant=%c%c%c%c hv=%d regout0=%sV dcdc1=%lu dcdc0=%lu pofcon=0x%lX usb=%d batt=%umV\r\n",
+             (unsigned long)NRF_FICR->INFO.PART, (char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v,
+             (int)_hv_mode, rov[ro & 7], (unsigned long)NRF_POWER->DCDCEN, (unsigned long)NRF_POWER->DCDCEN0,
+             (unsigned long)NRF_POWER->POFCON, (int)isExternalPowered(), (unsigned)getBattMilliVolts());
+    out.print(b);
+    return true;
+  }
+  if (strcmp(line, "ver") == 0) {
+    snprintf(b, sizeof(b), "VER %s %s rev=%s wdt=%ds\r\n", FIRMWARE_VERSION, FIRMWARE_BUILD_DATE, WATCH_GIT_REV, (int)WATCH_WDT_SECONDS);
+    out.print(b);
+    return true;
+  }
+  if (strcmp(line, "uptime") == 0) {
+    snprintf(b, sizeof(b), "UPTIME %lus\r\n", (unsigned long)(millis() / 1000UL));
+    out.print(b);
+    return true;
+  }
+  if (strcmp(line, "wdt test") == 0) {   // deliberately wedge the chip: the watchdog must reset it
+    out.print(wdtRunning() ? "WDT test: hanging with interrupts off, expect a reset\r\n" : "WDT test: watchdog not running, refusing\r\n");
+    if (!wdtRunning()) return true;
+    Serial.flush();
+    delay(100);
+    __disable_irq();
+    while (true) { }
+  }
+  return false;
 }
