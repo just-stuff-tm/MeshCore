@@ -98,6 +98,8 @@ namespace trail {
   int8_t compassCalResult();         // last result: 1 ok, 0 failed, -1 none
   const char* cardinal(float deg);
 
+  bool clock12();                 // clock screen: true = 12-hour (default), false = 24-hour
+  void setClock12(bool on);
   bool handleLine(const char* line, Print& out);                   // USB CLI
   int  getVars(char* out, int room);                               // companion custom vars
   bool setVar(const char* name, const char* value);

@@ -94,6 +94,17 @@ static uint32_t watchLocalTime(uint32_t utc, float tz_offset) {
   return (uint32_t)((int64_t)utc + off);
 }
 
+// "HH:MM" on the 24-hour clock, "h:MM" on the 12-hour clock (the default; set with `clock 12h|24h`)
+static void watchFmtTime(char* out, size_t n, const DateTime& dt) {
+  if (trail::clock12()) {
+    int h = dt.hour() % 12;
+    snprintf(out, n, "%d:%02d", h == 0 ? 12 : h, dt.minute());
+  } else {
+    snprintf(out, n, "%02d:%02d", dt.hour(), dt.minute());
+  }
+}
+static const char* watchAmPm(const DateTime& dt) { return dt.hour() < 12 ? "AM" : "PM"; }
+
 // Single-cell LiPo open-circuit curve (mV -> %), linear between points. A straight 3.0-4.2 V
 // line reads about 15% too low in the middle of the range (3.77 V is roughly 30%, not 64%).
 static int watchBattPercent(uint16_t mv) {
@@ -527,9 +538,12 @@ public:
       char time_str[8] = "--:--", date_str[16] = "no time sync";
       if (rtc_ok) {
         DateTime dt(watchLocalTime(raw_now, _node_prefs->tz_offset));
-        snprintf(time_str, sizeof(time_str), "%02d:%02d", dt.hour(), dt.minute());
-        snprintf(date_str, sizeof(date_str), "%s %s %d", WATCH_DOW[dt.dayOfTheWeek() % 7],
-                 WATCH_MON[(dt.month() + 11) % 12], dt.day());
+        watchFmtTime(time_str, sizeof(time_str), dt);
+        if (trail::clock12())   // 10 chars max on the 64 px row: "Thu 10 PM"
+          snprintf(date_str, sizeof(date_str), "%s %d %s", WATCH_DOW[dt.dayOfTheWeek() % 7], dt.day(), watchAmPm(dt));
+        else
+          snprintf(date_str, sizeof(date_str), "%s %s %d", WATCH_DOW[dt.dayOfTheWeek() % 7],
+                   WATCH_MON[(dt.month() + 11) % 12], dt.day());
       }
       display.setTextSize(2);
       display.drawTextCentered(display.width() / 2, 0, time_str);   // 5 chars x 12 px = 60 px
@@ -707,7 +721,10 @@ public:
         snprintf(tmp, sizeof(tmp), "%lu pts", (unsigned long)fm->points); watchRow(display, 1, tmp);
         if (fm->start_epoch >= 1735689600UL) {
           DateTime dt(watchLocalTime(fm->start_epoch, _node_prefs->tz_offset));
-          snprintf(tmp, sizeof(tmp), "%d/%d %02d:%02d", dt.month(), dt.day(), dt.hour(), dt.minute());
+          char hm[8];
+          watchFmtTime(hm, sizeof(hm), dt);
+          snprintf(tmp, sizeof(tmp), "%d/%d %s%s", dt.month(), dt.day(), hm,
+                   trail::clock12() ? (dt.hour() < 12 ? "a" : "p") : "");
         } else strcpy(tmp, trail::selectedId() == 0 ? "(newest)" : "");
         watchRow(display, 2, tmp);
         display.setColor(UIColor::secondary_txt);
@@ -841,9 +858,13 @@ public:
       char date_str[20] = "not synced";
       if (raw_now >= MIN_VALID_EPOCH) {
         DateTime dt(watchLocalTime(raw_now, _node_prefs->tz_offset));
-        snprintf(time_str, sizeof(time_str), "%02d:%02d", dt.hour(), dt.minute());
-        snprintf(date_str, sizeof(date_str), "%s %s %d %d", WATCH_DOW[dt.dayOfTheWeek() % 7],
-                 WATCH_MON[(dt.month() + 11) % 12], dt.day(), dt.year());
+        watchFmtTime(time_str, sizeof(time_str), dt);
+        if (trail::clock12())
+          snprintf(date_str, sizeof(date_str), "%s %s %d %s", WATCH_DOW[dt.dayOfTheWeek() % 7],
+                   WATCH_MON[(dt.month() + 11) % 12], dt.day(), watchAmPm(dt));
+        else
+          snprintf(date_str, sizeof(date_str), "%s %s %d %d", WATCH_DOW[dt.dayOfTheWeek() % 7],
+                   WATCH_MON[(dt.month() + 11) % 12], dt.day(), dt.year());
       }
       display.setColor(UIColor::primary_txt);
       display.setTextSize(3);

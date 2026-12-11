@@ -34,7 +34,7 @@ struct TrailCfg {
   uint16_t sel_id;
   int16_t rot;                        // fob "up" vs ICM +X, degrees
   int16_t decl10;                     // declination x10
-  uint8_t mag_cal, pad;
+  uint8_t mag_cal, clock24;           // clock24: 0 = 12-hour clock (default), 1 = 24-hour
   float off[3], scl[3];
 };
 struct IdxHdr { uint32_t magic; uint16_t next_id; uint16_t n; };
@@ -695,6 +695,14 @@ bool trail::handleLine(const char* line, Print& out) {
     else out.print("TRAIL usage: trail | start | stop | list | dump [id] | del <id> | clear | fav <id> | unfav <id> | sel <id> (0=newest) | back on|off | buzz on|off | target start|retrace\r\n");
     return true;
   }
+  if (strncmp(line, "clock", 5) == 0 && (line[5] == 0 || line[5] == ' ')) {
+    const char* a = line + 5; while (*a == ' ') a++;
+    if (strcmp(a, "12h") == 0 || strcmp(a, "12") == 0) setClock12(true);
+    else if (strcmp(a, "24h") == 0 || strcmp(a, "24") == 0) setClock12(false);
+    else if (*a != 0) { out.print("CLOCK usage: clock | clock 12h | clock 24h\r\n"); return true; }
+    out.print(clock12() ? "CLOCK 12h\r\n" : "CLOCK 24h\r\n");
+    return true;
+  }
   if (strncmp(line, "compass", 7) == 0) {
     const char* a = line + 7; while (*a == ' ') a++;
     if (*a == 0) { g_next_mag = 0; compassLoop(true); compassStatus(out); }
@@ -708,9 +716,16 @@ bool trail::handleLine(const char* line, Print& out) {
   return false;
 }
 
+bool trail::clock12() { return cfg.clock24 == 0; }
+void trail::setClock12(bool on) {
+  if (on == (cfg.clock24 == 0)) return;
+  cfg.clock24 = on ? 0 : 1;
+  saveCfg();
+}
+
 int trail::getVars(char* out, int room) {
-  return snprintf(out, room, "trail:%u,backtrack:%u,trail_buzz:%u,trail_target:%s,trail_follow:%u",
-                  cfg.rec, cfg.back, cfg.buzz, cfg.target ? "start" : "retrace", followId());
+  return snprintf(out, room, "trail:%u,backtrack:%u,trail_buzz:%u,trail_target:%s,trail_follow:%u,clock_12h:%u",
+                  cfg.rec, cfg.back, cfg.buzz, cfg.target ? "start" : "retrace", followId(), clock12() ? 1 : 0);
 }
 bool trail::setVar(const char* name, const char* v) {
   const bool on = v[0] == '1' || strcmp(v, "on") == 0;
@@ -719,6 +734,7 @@ bool trail::setVar(const char* name, const char* v) {
   if (strcmp(name, "trail_buzz") == 0) { setBuzz(on); return true; }
   if (strcmp(name, "trail_target") == 0) { setTarget(strcmp(v, "start") == 0 || v[0] == '1' ? 1 : 0); return true; }
   if (strcmp(name, "trail_follow") == 0) { select((uint16_t)atoi(v)); return true; }
+  if (strcmp(name, "clock_12h") == 0) { setClock12(on); return true; }
   return false;
 }
 
@@ -768,6 +784,8 @@ void trail::compassCalStart() {}
 int trail::compassCalLeft() { return -1; }
 int8_t trail::compassCalResult() { return -1; }
 const char* trail::cardinal(float) { return "-"; }
+bool trail::clock12() { return true; }
+void trail::setClock12(bool) {}
 bool trail::handleLine(const char*, Print&) { return false; }
 int trail::getVars(char* out, int room) { if (room > 0) out[0] = 0; return 0; }
 bool trail::setVar(const char*, const char*) { return false; }
