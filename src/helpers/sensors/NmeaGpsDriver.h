@@ -198,6 +198,10 @@ class NmeaGpsDriver : public GpsDriver {
         if (_resetPin != -1) digitalWrite(_resetPin, _resetActive);
 
         if (_peripheralPower != nullptr) _peripheralPower->release();
+#ifdef GPS_UART_END_ON_STOP
+        // stop the UART too, so an idle RX on an unpowered module doesn't keep the HF clock running
+        if (_hardwareSerial != nullptr) _hardwareSerial->end();
+#endif
         _started = false;
     }
 

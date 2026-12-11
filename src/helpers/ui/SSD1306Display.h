@@ -19,6 +19,16 @@
   #error "SPI OLED requires both PIN_OLED_CS and PIN_OLED_DC"
 #endif
 
+// Panels smaller than the 128x64 controller RAM (e.g. the 0.49" 64x32 window of the
+// LilyGo T-Impulse Plus sits at column 32, row 32): define DISPLAY_WIN_W/H/X/Y and all
+// drawing is clipped/translated to that window; width()/height() report the window size.
+#ifndef DISPLAY_WIN_W
+  #define DISPLAY_WIN_W 128
+  #define DISPLAY_WIN_H 64
+  #define DISPLAY_WIN_X 0
+  #define DISPLAY_WIN_Y 0
+#endif
+
 class SSD1306Display : public DisplayDriver {
   Adafruit_SSD1306 display;
   bool _isOn;
@@ -27,7 +37,7 @@ class SSD1306Display : public DisplayDriver {
 
   bool i2c_probe(TwoWire& wire, uint8_t addr);
 public:
-  SSD1306Display(RefCountedDigitalPin* peripher_power=NULL) : DisplayDriver(128, 64), 
+  SSD1306Display(RefCountedDigitalPin* peripher_power=NULL) : DisplayDriver(DISPLAY_WIN_W, DISPLAY_WIN_H), 
 #if defined(PIN_OLED_CS) && defined(PIN_OLED_DC)
       display(128, 64, &SPI, PIN_OLED_DC, PIN_OLED_RESET, PIN_OLED_CS),
 #else

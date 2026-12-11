@@ -75,9 +75,14 @@ void SerialBLEInterface::onSecured(uint16_t connection_handle) {
   }
 }
 
+// millis() of the last passkey request (0 = none); a UI may read it to show the PIN
+volatile uint32_t ble_pairing_request_ms = 0;
+
 bool SerialBLEInterface::onPairingPasskey(uint16_t connection_handle, uint8_t const passkey[6], bool match_request) {
   (void)connection_handle;
   (void)passkey;
+  uint32_t now = millis();
+  ble_pairing_request_ms = now ? now : 1;
   BLE_DEBUG_PRINTLN("SerialBLEInterface: pairing passkey request match=%d", match_request);
   return true;
 }

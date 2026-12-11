@@ -44,6 +44,13 @@ extern "C"
 #define IIC_SDA_2 _PINNUM(0, 20)
 #define IIC_SCL_2 _PINNUM(0, 15)
 
+// ICM20948 IMU (V1.0 boards; from LilyGO T-Impulse-Plus libraries/private_library/pin_config.h)
+// shares the I2C bus P1.08 (SDA) / P0.11 (SCL) with the SGM41562 charger
+#define ICM20948_ADDRESS 0x69
+#define ICM20948_SDA IIC_SDA_1
+#define ICM20948_SCL IIC_SCL_1
+#define ICM20948_INT _PINNUM(0, 7)
+
 // TTP223
 #define TTP223_KEY _PINNUM(1, 4)
 

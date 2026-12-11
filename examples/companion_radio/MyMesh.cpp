@@ -2556,6 +2556,10 @@ void MyMesh::checkCLIRescueCmd() {
 
     } else if (strcmp(cli_command, "reboot") == 0) {
       board.reboot();  // doesn't return
+#ifdef WATCH_USB_CLI
+    } else if (board.handleUsbLine(cli_command, Serial)) {
+      // handled: bootinfo / ver / uptime / wdt test (T-Impulse Plus)
+#endif
     } else {
       Serial.println("  Error: unknown command");
     }
@@ -2598,6 +2602,9 @@ void MyMesh::loop() {
     checkCLIRescueCmd();
   } else {
     checkSerialInterface();
+#ifdef WATCH_USB_CLI
+    board.pollUsbCli();   // read-only status commands on the otherwise unused USB serial
+#endif
 #if defined(ENABLE_WIFI_INTERFACE) && defined(RP2040_PLATFORM) && !defined(ENABLE_USB_INTERFACE)
     // RP2040 WiFi builds are headless and have no way into the rescue CLI (that needs a
     // display + long-press), so serve config commands on the otherwise unused USB serial

@@ -36,3 +36,17 @@ mesh::LocalIdentity radio_new_identity() {
   RadioNoiseListener rng(radio);
   return mesh::LocalIdentity(&rng);  // create new random identity
 }
+
+#if defined(WATCH_USB_CLI) && defined(ENV_INCLUDE_GPS)
+// USB 'gpsinfo': receiver state and satellite counts (read-only, no coordinates)
+void watchGpsInfo(Print& out) {
+  LocationProvider* l = sensors.getLocationProvider();
+  if (l == NULL) { out.print("GPSINFO none\r\n"); return; }
+  LocationProvider::SkyView sv;
+  l->getSkyView(sv);
+  char b[120];
+  snprintf(b, sizeof(b), "GPSINFO on=%d active=%d valid=%d used=%u in_view=%u tracked=%u strong=%u best=%udBHz\r\n",
+           (int)l->isGpsOn(), (int)l->isActive(), (int)l->isValid(), sv.used, sv.inView, sv.tracked, sv.strong, sv.bestSnr);
+  out.print(b);
+}
+#endif

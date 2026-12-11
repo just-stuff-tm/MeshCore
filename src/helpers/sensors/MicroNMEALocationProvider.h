@@ -3,6 +3,7 @@
 #include "NmeaGpsDriver.h"
 #include "LocationProvider.h"
 #include <MicroNMEA.h>
+#include <limits.h>
 #include <RTClib.h>
 #include <string.h>
 #include "GpsGuard.h"   // epochFromFields(); the guard itself only with GPS_GUARD
@@ -51,6 +52,8 @@ class MicroNMEALocationProvider : public LocationProvider {
     unsigned long _firstFixInWindow = 0;
     bool _goodFixInWindow = false;   // a fix that lets the GPS sleep (3D, or fix mode unknown)
     bool _acquiringPeriodically = false;
+    bool _motionSleep = false;       // receiver held off because the device sits still
+    bool _holdOn = false;            // receiver kept on continuously (trail logging / backtrack)
     unsigned long _onceDeadline = 0;
     static const unsigned long TIME_SYNC_INTERVAL = 1800000;
 
@@ -77,6 +80,63 @@ class MicroNMEALocationProvider : public LocationProvider {
         if (s != NULL && s[1] >= '1' && s[1] <= '3') {
             _gsa_fix_mode = s[1] - '0';
             _gsa_ms = millis();
+        }
+    }
+    // GSV: one slot per constellation talker (GP, GL, GA, GB/BD, GQ, other). A cycle of parts is
+    // gathered in the "work" fields and published when its last part arrives.
+    struct GsvSlot {
+        uint8_t inView = 0, best = 0, strong = 0, tracked = 0;
+        uint8_t wBest = 0, wStrong = 0, wTracked = 0;
+        unsigned long ms = 0;   // when the last complete cycle was published
+    };
+    GsvSlot _gsv[6];
+    unsigned long _gga_ms = 0;
+    uint8_t _gga_used = 0;
+
+    static bool isGsv(const char* id) {
+        const size_t n = strlen(id);
+        return n >= 3 && strcmp(id + n - 3, "GSV") == 0;
+    }
+    static int gsvSlot(const char* s) {   // s = "$GPGSV,..."
+        if (s[1] == 'B' && s[2] == 'D') return 3;
+        if (s[1] != 'G') return 5;
+        switch (s[2]) { case 'P': return 0; case 'L': return 1; case 'A': return 2; case 'B': return 3; case 'Q': return 4; }
+        return 5;
+    }
+    static const char* nextField(const char* s) {   // start of the next field, or NULL at the end
+        s = strchr(s, ',');
+        return s != NULL ? s + 1 : NULL;
+    }
+    // $--GSV,<parts>,<part>,<in view>,{<prn>,<elev>,<az>,<snr>}x(1..4)[,<signal id>]*hh
+    void parseGsv(const char* s) {
+        GsvSlot& g = _gsv[gsvSlot(s)];
+        const char* f = nextField(s); if (f == NULL) return;
+        const int parts = atoi(f);
+        f = nextField(f); if (f == NULL) return;
+        const int part = atoi(f);
+        f = nextField(f); if (f == NULL) return;
+        const int inView = atoi(f);
+        if (parts < 1 || part < 1 || part > parts || inView < 0 || inView > 99) return;
+        if (part == 1) { g.wBest = 0; g.wStrong = 0; g.wTracked = 0; }
+        for (int i = 0; i < 4; i++) {
+            const char* prn = nextField(f); if (prn == NULL) break;
+            const char* el = nextField(prn); if (el == NULL) break;
+            const char* az = nextField(el); if (az == NULL) break;
+            const char* snr = nextField(az); if (snr == NULL) break;
+            f = snr;
+            if (*prn == ',' || *prn == '*') break;   // empty slot (or a trailing signal id)
+            if (*snr >= '0' && *snr <= '9') {
+                const int v = atoi(snr);
+                if (v > 0 && v < 100) {
+                    g.wTracked++;
+                    if (v >= 30) g.wStrong++;
+                    if (v > g.wBest) g.wBest = (uint8_t)v;
+                }
+            }
+        }
+        if (part == parts) {
+            g.inView = (uint8_t)inView; g.best = g.wBest; g.strong = g.wStrong; g.tracked = g.wTracked;
+            g.ms = millis();
         }
     }
     // 0 (unknown) if the receiver does not send GSA, or sent none recently
@@ -112,6 +172,16 @@ class MicroNMEALocationProvider : public LocationProvider {
 
     void finishPeriodicAcquisition() {
         if (_firstFixInWindow == 0) fixStatsMiss();
+        if (_holdOn) {                     // held on: close the window but leave the receiver running
+            _acquiringPeriodically = false;
+            _nextAcquisition = millis() + _gpsPeriodSeconds * 1000UL;
+            return;
+        }
+#ifdef WATCH_DIAG_GPS_STAY
+        _acquiringPeriodically = false;   // diagnostic: keep the receiver on after the window closes
+        _nextAcquisition = millis() + _gpsPeriodSeconds * 1000UL;
+        return;
+#endif
         _driver->stop();
         nmea.clear();      // the parser keeps the last time as valid otherwise
         time_valid = 0;
@@ -193,6 +263,7 @@ public:
 
     void begin() override {
         _begin_calls++;
+        _motionSleep = false;
         _onceDeadline = 0;
         const bool wasActive = _driver->isActive();
         _driver->begin();
@@ -262,7 +333,53 @@ public:
         return (uint32_t)(millis() - _acquisitionStarted) / 1000UL;
     }
 
+    void setMotionSleep(bool sleep) override {
+        if (sleep == _motionSleep) return;
+        if (sleep) {
+            _motionSleep = true;
+            _onceDeadline = 0;
+            _acquiringPeriodically = false;
+            if (_driver->isActive()) _driver->stop();
+            nmea.clear();
+            time_valid = 0;
+        } else {
+            _motionSleep = false;
+            if (_gpsOn) {            // same as turning the GPS on: a new acquisition starts now
+                begin();
+                reset();
+            }
+        }
+    }
+
+    bool isMotionSleeping() const override { return _motionSleep; }
+
+    bool getMotion(long& speed_mknots, long& course_mdeg) override {
+        if (!_driver->isActive() || !nmea.isValid()) return false;
+        const long spd = nmea.getSpeed();
+        const long crs = nmea.getCourse();
+        if (spd == LONG_MIN) return false;
+        speed_mknots = spd;
+        course_mdeg = crs == LONG_MIN ? -1 : crs;
+        return true;
+    }
+
+    void setHoldOn(bool hold) override {
+        if (hold == _holdOn) return;
+        _holdOn = hold;
+        if (hold) {
+            // receiver off between periodic windows: start a window now; it stays open while held
+            if (_gpsOn && !_motionSleep && !_driver->isActive()) startPeriodicAcquisition();
+        } else if (_gpsPeriodSeconds > 0 && _driver->isActive() && !_acquiringPeriodically && _onceDeadline == 0) {
+            _driver->stop();               // back to the normal duty cycle
+            nmea.clear();
+            time_valid = 0;
+            _nextAcquisition = millis() + _gpsPeriodSeconds * 1000UL;
+        }
+    }
+    bool isHoldOn() const override { return _holdOn; }
+
     bool startOnce() override {
+        _motionSleep = false;
         if (_gpsOn) { // already on, acquire now
             _nextAcquisition = millis();
             return true;
@@ -314,6 +431,18 @@ public:
         _clock->setCurrentTime(getTimestamp());
         _time_sync_needed = false;
         _last_time_sync = millis();
+        return true;
+    }
+    bool getSkyView(SkyView& out) override {
+        out = SkyView();
+        const unsigned long now = millis();
+        for (const GsvSlot& g : _gsv) {
+            if (g.ms == 0 || (uint32_t)(now - g.ms) > 5000) continue;
+            out.inView += g.inView; out.strong += g.strong; out.tracked += g.tracked;
+            if (g.best > out.bestSnr) out.bestSnr = g.best;
+        }
+        if (_gga_ms != 0 && (uint32_t)(now - _gga_ms) <= 5000) out.used = _gga_used;
+        out.fixMode = currentFixMode();
         return true;
     }
     long satellitesCount() override {
@@ -371,7 +500,11 @@ public:
             }
         }
 
-        if (_gpsOn && _gpsPeriodSeconds > 0 && !_acquiringPeriodically &&
+        if (_holdOn && _gpsOn && !_motionSleep && !_driver->isActive()) {
+            startPeriodicAcquisition();    // held on (e.g. after motion sleep ended): restart now
+        }
+        if (_gpsOn && !_motionSleep && _gpsPeriodSeconds > 0 && !_acquiringPeriodically &&
+            !(_holdOn && _driver->isActive()) &&
             (long)(millis() - _nextAcquisition) >= 0) {
             startPeriodicAcquisition();
         }
@@ -394,6 +527,8 @@ public:
 
                     const char* messageId = nmea.getMessageID();
                     if (isGsa(messageId)) parseGsa(nmea.getSentence());
+                    else if (isGsv(messageId)) parseGsv(nmea.getSentence());
+                    else if (strcmp(messageId, "GGA") == 0) { _gga_used = nmea.getNumSatellites(); _gga_ms = millis(); }
 #ifdef GPS_GUARD
                     if (parsed && !nmea.isValid() &&
                         (strcmp(messageId, "GGA") == 0 || strcmp(messageId, "RMC") == 0)) {
