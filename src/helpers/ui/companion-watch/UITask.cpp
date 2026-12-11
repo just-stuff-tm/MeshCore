@@ -104,6 +104,11 @@ static void watchFmtTime(char* out, size_t n, const DateTime& dt) {
   }
 }
 static const char* watchAmPm(const DateTime& dt) { return dt.hour() < 12 ? "AM" : "PM"; }
+// a trail's short name (set from the app), or "#id" when it has none
+static void watchTrailLabel(char* out, size_t n, const TrailMeta* m) {
+  const char* nm = trail::name(m->id);
+  if (nm[0]) snprintf(out, n, "%s", nm); else snprintf(out, n, "#%u", m->id);
+}
 
 // Single-cell LiPo open-circuit curve (mV -> %), linear between points. A straight 3.0-4.2 V
 // line reads about 15% too low in the middle of the range (3.77 V is roughly 30%, not 64%).
@@ -346,6 +351,7 @@ class HomeScreen : public UIScreen {
     BACK,       // backtrack arrow + distance, hold = backtrack on/off
     TRAILS,     // trail to backtrack, hold = next (older) trail
     FAV,        // pin that trail, hold = fav on/off
+    DELTRAIL,   // delete that trail, hold twice (within 4 s) = delete
     BACKOPT,    // retrace/start x buzz on/off, hold = next combination
     COMPASS,    // heading, hold = figure-8 calibration
 #endif
@@ -373,6 +379,10 @@ class HomeScreen : public UIScreen {
   NodePrefs* _node_prefs;
   uint8_t _page;
   bool _shutdown_init;
+  uint16_t _del_armed_id = 0;
+  uint8_t _trail_menu = 0;            // TRAILS hold menu: 0 closed, 1 Older, 2 Continue, 3 New, 4 Stop/Cancel
+  unsigned long _trail_menu_until = 0;
+  unsigned long _del_armed_until = 0;
   int recent_next_idx;
   AdvertPath recent[UI_RECENT_LIST_SIZE];
 #if UI_DISCOVER_SCREEN
@@ -680,7 +690,7 @@ public:
         watchRow(display, 0, "Backtrack");
         watchRow(display, 1, "off");
         { const TrailMeta* fm = trail::find(trail::followId());
-          if (fm) snprintf(tmp, sizeof(tmp), "#%u %lupt", fm->id, (unsigned long)fm->points); else strcpy(tmp, "no trail");
+          if (fm) watchTrailLabel(tmp, sizeof(tmp), fm); else strcpy(tmp, "no trail");
           watchRow(display, 2, tmp); }
         display.setColor(UIColor::secondary_txt);
         watchRow(display, 3, "hold=go");
@@ -712,13 +722,36 @@ public:
       display.drawTextLeftAlign(33, 24, trail::buzzOn() ? "Bz on" : "Bz --");
       return 500;
     }
+    if (_page == HomePage::DELTRAIL) {
+      const TrailMeta* fm = trail::find(trail::followId());
+      watchRow(display, 0, "Delete");
+      if (fm == NULL) { watchRow(display, 1, "no trail"); return 5000; }
+      watchTrailLabel(tmp, sizeof(tmp), fm); watchRow(display, 1, tmp);
+      if (fm->flags & TRF_OPEN) watchRow(display, 2, "recording");
+      else if (_del_armed_id == fm->id && millis() < _del_armed_until) watchRow(display, 2, "hold=YES");
+      display.setColor(UIColor::secondary_txt);
+      watchRow(display, 3, (_del_armed_id == fm->id && millis() < _del_armed_until) ? "click=no" : "hold x2");
+      return 500;
+    }
+    if (_page == HomePage::TRAILS && _trail_menu && millis() < _trail_menu_until) {
+      const TrailMeta* fm = trail::find(trail::followId());
+      if (fm) watchTrailLabel(tmp, sizeof(tmp), fm); else strcpy(tmp, "Trails");
+      watchRow(display, 0, tmp);
+      static const char* const opts[] = { "", "> Older", "> Continue", "> New", "> Cancel" };
+      watchRow(display, 1, (_trail_menu == 4 && trail::recording()) ? "> Stop" : opts[_trail_menu]);
+      display.setColor(UIColor::secondary_txt);
+      watchRow(display, 2, "click=next");
+      watchRow(display, 3, "hold=ok");
+      return 300;
+    }
     if (_page == HomePage::TRAILS || _page == HomePage::FAV) {
       const TrailMeta* fm = trail::find(trail::followId());
       if (fm == NULL) { watchRow(display, 0, "Trails"); watchRow(display, 1, "none yet"); return 5000; }
-      snprintf(tmp, sizeof(tmp), "#%u%s%s", fm->id, (fm->flags & TRF_PINNED) ? " fav" : "", (fm->flags & TRF_OPEN) ? " R" : "");
+      watchTrailLabel(tmp, sizeof(tmp), fm);
       watchRow(display, 0, tmp);
       if (_page == HomePage::TRAILS) {
-        snprintf(tmp, sizeof(tmp), "%lu pts", (unsigned long)fm->points); watchRow(display, 1, tmp);
+        snprintf(tmp, sizeof(tmp), "%lupt%s%s", (unsigned long)fm->points, (fm->flags & TRF_PINNED) ? " fav" : "", (fm->flags & TRF_OPEN) ? " R" : "");
+        watchRow(display, 1, tmp);
         if (fm->start_epoch >= 1735689600UL) {
           DateTime dt(watchLocalTime(fm->start_epoch, _node_prefs->tz_offset));
           char hm[8];
@@ -1306,6 +1339,15 @@ public:
   }
 
   bool handleInput(char c) override {
+#ifdef WATCH_TRAIL_PAGES
+    if (_trail_menu && (_page != HomePage::TRAILS || millis() >= _trail_menu_until)) _trail_menu = 0;
+    if (_trail_menu && (c == KEY_NEXT || c == KEY_RIGHT)) {   // click steps through the menu
+      _trail_menu = _trail_menu % 4 + 1; _trail_menu_until = millis() + 8000;
+      return true;
+    }
+    if (_trail_menu && (c == KEY_LEFT || c == KEY_PREV)) { _trail_menu = 0; return true; }
+    if (c == KEY_NEXT || c == KEY_RIGHT || c == KEY_LEFT || c == KEY_PREV) _del_armed_id = 0;
+#endif
     if (c == KEY_LEFT || c == KEY_PREV) {
       _page = (_page + HomePage::Count - 1) % HomePage::Count;
       syncTrailFlags();
@@ -1365,7 +1407,7 @@ public:
 #ifdef WATCH_TRAIL_PAGES
     if (c == KEY_ENTER && _page == HomePage::MOVE) {
       bool ok = trail::setRecording(!trail::recording());
-      _task->showAlert(!ok ? "Trail fail" : (trail::recording() ? "Trail ON" : "Trail off"), 900);
+      _task->showAlert(!ok ? "Trail fail" : (trail::recording() ? "Trail ON" : (trail::lastStopDiscarded() ? "Too short" : "Trail off")), 900);
       return true;
     }
     if (c == KEY_ENTER && _page == HomePage::BACK) {
@@ -1374,8 +1416,27 @@ public:
       return true;
     }
     if (c == KEY_ENTER && _page == HomePage::TRAILS) {
-      trail::selectNext();
-      _task->showAlert(trail::selectedId() == 0 ? "Newest" : "Older", 700);
+      if (!_trail_menu || millis() >= _trail_menu_until) {   // hold opens the menu
+        _trail_menu = 1; _trail_menu_until = millis() + 8000;
+        return true;
+      }
+      const uint8_t opt = _trail_menu;
+      _trail_menu = 0;
+      if (opt == 1) {
+        trail::selectNext();
+        _task->showAlert(trail::selectedId() == 0 ? "Newest" : "Older", 700);
+      } else if (opt == 2) {
+        const TrailMeta* fm = trail::find(trail::followId());
+        bool ok = fm != NULL && trail::resume(fm->id);
+        _task->showAlert(ok ? "Continuing" : "Can't cont", 900);
+      } else if (opt == 3) {
+        if (trail::recording()) trail::setRecording(false);
+        bool ok = trail::setRecording(true);
+        _task->showAlert(ok ? "New trail" : "Trail fail", 900);
+      } else if (opt == 4 && trail::recording()) {
+        trail::setRecording(false);
+        _task->showAlert(trail::lastStopDiscarded() ? "Too short" : "Trail off", 900);
+      }
       return true;
     }
     if (c == KEY_ENTER && _page == HomePage::FAV) {
@@ -1384,6 +1445,19 @@ public:
       int rr = trail::setPinned(fm->id, !(fm->flags & TRF_PINNED));
       fm = trail::find(trail::followId());
       _task->showAlert(rr == -3 ? "Favs full" : ((fm && (fm->flags & TRF_PINNED)) ? "Fav ON" : "Fav off"), 900);
+      return true;
+    }
+    if (c == KEY_ENTER && _page == HomePage::DELTRAIL) {
+      const TrailMeta* fm = trail::find(trail::followId());
+      if (fm == NULL) { _task->showAlert("No trail", 900); return true; }
+      if (fm->flags & TRF_OPEN) { _task->showAlert("Stop rec", 900); return true; }
+      if (_del_armed_id != fm->id || millis() >= _del_armed_until) {
+        _del_armed_id = fm->id; _del_armed_until = millis() + 4000;
+        _task->showAlert("Hold again", 900);
+        return true;
+      }
+      _del_armed_id = 0;
+      _task->showAlert(trail::remove(fm->id) ? "Deleted" : "Del fail", 900);
       return true;
     }
     if (c == KEY_ENTER && _page == HomePage::BACKOPT) {   // retrace+buzz -> retrace -> start+buzz -> start

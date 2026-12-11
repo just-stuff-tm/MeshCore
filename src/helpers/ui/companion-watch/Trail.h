@@ -17,6 +17,7 @@ class LocationProvider;
 #define TRAIL_MAX_PINS     4
 #define TRAIL_BUDGET       32768UL
 #define TRAIL_MAX_POINTS   8192UL
+#define TRAIL_NAME_LEN     10      // short name: one 64 px row of the 6 px font
 
 // trail flags
 #define TRF_PINNED    0x01
@@ -64,7 +65,9 @@ namespace trail {
   void flush();
 
   bool recording();
-  bool setRecording(bool on);     // on = new trail
+  bool setRecording(bool on);     // on = new trail; off discards a trail < 2 points or < 10 m
+  bool resume(uint16_t id);       // continue recording into an existing trail
+  bool lastStopDiscarded();
   uint16_t activeId();            // trail being recorded (0 = none)
   uint32_t activePoints();
   int  count();
@@ -98,6 +101,8 @@ namespace trail {
   int8_t compassCalResult();         // last result: 1 ok, 0 failed, -1 none
   const char* cardinal(float deg);
 
+  const char* name(uint16_t id);  // short name, "" when unnamed
+  bool setName(uint16_t id, const char* s, int len);
   bool clock12();                 // clock screen: true = 12-hour (default), false = 24-hour
   void setClock12(bool on);
   bool handleLine(const char* line, Print& out);                   // USB CLI

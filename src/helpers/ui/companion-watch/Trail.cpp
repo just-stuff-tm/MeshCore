@@ -38,6 +38,7 @@ struct TrailCfg {
   float off[3], scl[3];
 };
 struct IdxHdr { uint32_t magic; uint16_t next_id; uint16_t n; };
+struct TrailName { uint16_t id; char s[TRAIL_NAME_LEN + 1]; uint8_t pad; };   // stored after the metas in /tidx
 
 static TrailCfg cfg;
 static void (*g_buzz)(uint8_t) = NULL;
@@ -46,6 +47,8 @@ static bool g_store_init = false;
 static bool g_fs_ok = false;
 static TrailMeta g_meta[TRAIL_MAX];
 static int g_n = 0;
+static TrailName g_names[TRAIL_MAX];
+static int g_nn = 0;
 static uint16_t g_next_id = 1;
 static bool g_idx_dirty = false;
 static TrailPt g_pend[TR_BATCH];
@@ -77,6 +80,27 @@ static uint8_t csumOf(const TrailPt& p) {
   for (int i = 0; i < TR_REC - 1; i++) x ^= b[i];
   return x;
 }
+static bool readPt(uint16_t id, uint32_t i, TrailPt& p);
+static bool deleteAt(int i);
+static bool g_discarded = false;      // the last stop threw the trail away (too short)
+// a closed trail too short to keep: < 2 points or < 10 m (about 30 ft) of track
+static bool isStub(int k) {
+  const TrailMeta& m = g_meta[k];
+  if (m.flags & (TRF_OPEN | TRF_UPLOADED | TRF_PARTIAL)) return false;
+  if (m.points < 2) return true;
+  if (m.points > 200) return false;
+  TrailPt a, b;
+  if (!readPt(m.id, 0, a)) return false;
+  float d = 0;
+  for (uint32_t i = 1; i < m.points && d < 10.0f; i++) {
+    if (!readPt(m.id, i, b)) return false;
+    float dy = (b.lat - a.lat) * 0.1113f;                                   // m per micro-degree
+    float dx = (b.lon - a.lon) * 0.1113f * cosf(a.lat * 1e-6f * (float)M_PI / 180.0f);
+    d += sqrtf(dx * dx + dy * dy);
+    a = b;
+  }
+  return d < 10.0f;
+}
 static void fname(char* o, uint16_t id) { snprintf(o, 10, "/t%u", (unsigned)id); }
 
 static void saveCfg() {
@@ -99,6 +123,14 @@ static void saveIdx() {
   IdxHdr h = { TR_IDX_MAGIC, g_next_id, (uint16_t)g_n };
   f.write((const uint8_t*)&h, sizeof(h));
   f.write((const uint8_t*)g_meta, sizeof(TrailMeta) * g_n);
+  for (int k = 0; k < g_nn; ) {     // names of deleted trails go with them
+    bool live = false;
+    for (int i = 0; i < g_n; i++) if (g_meta[i].id == g_names[k].id) { live = true; break; }
+    if (live) k++; else { g_names[k] = g_names[g_nn - 1]; g_nn--; }
+  }
+  uint16_t nn = (uint16_t)g_nn;
+  f.write((const uint8_t*)&nn, sizeof(nn));
+  f.write((const uint8_t*)g_names, sizeof(TrailName) * g_nn);
   f.close();
 }
 static int idxOf(uint16_t id) { for (int i = 0; i < g_n; i++) if (g_meta[i].id == id) return i; return -1; }
@@ -116,6 +148,12 @@ static void storeInit() {
     if (f.read((uint8_t*)&h, sizeof(h)) == sizeof(h) && h.magic == TR_IDX_MAGIC && h.n <= TRAIL_MAX &&
         f.read((uint8_t*)g_meta, sizeof(TrailMeta) * h.n) == (int)(sizeof(TrailMeta) * h.n)) {
       g_n = h.n; g_next_id = h.next_id ? h.next_id : 1;
+      uint16_t nn = 0;              // older index files have no names
+      if (f.read((uint8_t*)&nn, sizeof(nn)) == sizeof(nn) && nn <= TRAIL_MAX &&
+          f.read((uint8_t*)g_names, sizeof(TrailName) * nn) == (int)(sizeof(TrailName) * nn)) {
+        g_nn = nn;
+        for (int k = 0; k < g_nn; k++) g_names[k].s[TRAIL_NAME_LEN] = 0;
+      }
     }
     f.close();
   }
@@ -138,6 +176,7 @@ static void storeInit() {
     i++;
   }
   if (cfg.rec && openIdx() < 0) { cfg.rec = 0; saveCfg(); }
+  for (int i = g_n - 1; i >= 0; i--) if (isStub(i)) { deleteAt(i); changed = true; }   // empty leftovers
   if (changed) saveIdx();
 }
 
@@ -209,9 +248,34 @@ bool trail::setRecording(bool on) {
   } else {
     flush();
     int a = openIdx();
-    if (a >= 0) { g_meta[a].flags &= ~TRF_OPEN; saveIdx(); }
+    g_discarded = false;
+    if (a >= 0) {
+      g_meta[a].flags &= ~TRF_OPEN;
+      if (isStub(a)) { deleteAt(a); g_discarded = true; }
+      saveIdx();
+    }
   }
   cfg.rec = on ? 1 : 0;
+  saveCfg();
+  return true;
+}
+bool trail::lastStopDiscarded() { return g_discarded; }
+// keep recording into an existing trail (points are appended to its file)
+bool trail::resume(uint16_t id) {
+  storeInit();
+  if (!g_fs_ok) return false;
+  if (cfg.rec && activeId() == id) return true;
+  int k = idxOf(id);
+  if (k < 0 || (g_meta[k].flags & (TRF_PARTIAL | TRF_UPLOADED)) || g_meta[k].points >= TRAIL_MAX_POINTS) return false;
+  if (cfg.rec) setRecording(false);
+  k = idxOf(id);
+  if (k < 0) return false;
+  flush();
+  g_meta[k].flags = (g_meta[k].flags | TRF_OPEN) & ~TRF_SYNCED;
+  saveIdx();
+  g_have_last = false;
+  if (g_gpsOn) g_gpsOn();
+  cfg.rec = 1;
   saveCfg();
   return true;
 }
@@ -596,6 +660,7 @@ int trail::handleBle(const uint8_t* in, int len, uint8_t* out, int room) {
         case 3: setBuzz(in[3] != 0); return 0;
         case 4: setTarget(in[3]); return 0;
         case 5: if (len < 5) return -6; select(get16(in + 3)); return 0;
+        case 6: if (len < 5) return -6; return resume(get16(in + 3)) ? 0 : -4;     // continue recording [id]
         default: return -6;
       }
     }
@@ -613,7 +678,17 @@ int trail::handleBle(const uint8_t* in, int len, uint8_t* out, int room) {
       return upData(get16(in + 2), get32(in + 4), n, in + 9);
     }
     case 0x0A: return len >= 4 ? upEnd(get16(in + 2)) : -6;                                // upload end [id]
-    case 0x0B: return clearAll() ? 0 : -5;                                                  // delete all
+    case 0x0B: return clearAll() ? 0 : -5;
+    case 0x0C: return (len >= 4 && setName(get16(in + 2), (const char*)in + 4, len - 4)) ? 0 : -2;          // rename [id][short name, ASCII, <= 10]
+    case 0x0D: {   // name [id] -> [id u16][len u8][name]
+      if (len < 4 || room < 5 + TRAIL_NAME_LEN) return -6;
+      uint16_t id = get16(in + 2);
+      if (idxOf(id) < 0) return -2;
+      const char* nm = name(id);
+      int n = (int)strlen(nm);
+      put16(out + 2, id); out[4] = (uint8_t)n; memcpy(out + 5, nm, n);
+      return 5 + n;
+    }                                                  // delete all
   }
   return -1;
 }
@@ -655,7 +730,7 @@ static void list(Print& out) {
   char b[100];
   for (int i = 0; i < g_n; i++) {
     const TrailMeta& m = g_meta[i];
-    snprintf(b, sizeof(b), "  #%u pts=%lu start=%lu end=%lu%s%s%s%s\r\n", m.id, (unsigned long)m.points, (unsigned long)m.start_epoch,
+    snprintf(b, sizeof(b), "  #%u %s pts=%lu start=%lu end=%lu%s%s%s%s\r\n", m.id, trail::name(m.id), (unsigned long)m.points, (unsigned long)m.start_epoch,
              (unsigned long)m.end_epoch, (m.flags & TRF_PINNED) ? " fav" : "", (m.flags & TRF_SYNCED) ? " synced" : "",
              (m.flags & TRF_UPLOADED) ? " uploaded" : "", (m.flags & TRF_OPEN) ? " REC" : "");
     out.print(b);
@@ -677,7 +752,8 @@ bool trail::handleLine(const char* line, Print& out) {
     const char* a = line + 5; while (*a == ' ') a++;
     if (*a == 0) status(out);
     else if (strcmp(a, "start") == 0) { out.print(setRecording(true) ? "" : "TRAIL start failed (full of favs?)\r\n"); status(out); }
-    else if (strcmp(a, "stop") == 0) { setRecording(false); status(out); }
+    else if (strcmp(a, "stop") == 0) { setRecording(false); if (g_discarded) out.print("TRAIL too short, discarded\r\n"); status(out); }
+    else if (strncmp(a, "cont ", 5) == 0) { out.print(resume((uint16_t)atoi(a + 5)) ? "" : "TRAIL cannot continue that trail\r\n"); status(out); }
     else if (strcmp(a, "list") == 0) { status(out); list(out); }
     else if (strcmp(a, "clear") == 0) { out.print(clearAll() ? "TRAIL all deleted\r\n" : "TRAIL no flash\r\n"); }
     else if (strcmp(a, "dump") == 0) dump(out, 0);
@@ -686,13 +762,18 @@ bool trail::handleLine(const char* line, Print& out) {
     else if (strncmp(a, "fav ", 4) == 0) { int r = setPinned((uint16_t)atoi(a + 4), true); out.print(r == 0 ? "TRAIL fav on\r\n" : (r == -3 ? "TRAIL favs full\r\n" : "TRAIL not found\r\n")); }
     else if (strncmp(a, "unfav ", 6) == 0) { int r = setPinned((uint16_t)atoi(a + 6), false); out.print(r == 0 ? "TRAIL fav off\r\n" : "TRAIL not found\r\n"); }
     else if (strncmp(a, "sel ", 4) == 0) { select((uint16_t)atoi(a + 4)); status(out); }
+    else if (strncmp(a, "name ", 5) == 0) {
+      const char* p = a + 5; uint16_t id = (uint16_t)atoi(p);
+      while (*p && *p != ' ') p++; while (*p == ' ') p++;
+      out.print(setName(id, p, (int)strlen(p)) ? "TRAIL named\r\n" : "TRAIL not found\r\n");
+    }
     else if (strcmp(a, "back on") == 0) { setBacktrack(true); status(out); }
     else if (strcmp(a, "back off") == 0) { setBacktrack(false); status(out); }
     else if (strcmp(a, "buzz on") == 0) { setBuzz(true); status(out); }
     else if (strcmp(a, "buzz off") == 0) { setBuzz(false); status(out); }
     else if (strcmp(a, "target start") == 0) { setTarget(1); status(out); }
     else if (strcmp(a, "target retrace") == 0) { setTarget(0); status(out); }
-    else out.print("TRAIL usage: trail | start | stop | list | dump [id] | del <id> | clear | fav <id> | unfav <id> | sel <id> (0=newest) | back on|off | buzz on|off | target start|retrace\r\n");
+    else out.print("TRAIL usage: trail | start | stop | cont <id> | list | dump [id] | del <id> | clear | fav <id> | unfav <id> | sel <id> (0=newest) | name <id> <short name> | back on|off | buzz on|off | target start|retrace\r\n");
     return true;
   }
   if (strncmp(line, "clock", 5) == 0 && (line[5] == 0 || line[5] == ' ')) {
@@ -716,6 +797,27 @@ bool trail::handleLine(const char* line, Print& out) {
   return false;
 }
 
+const char* trail::name(uint16_t id) {
+  for (int k = 0; k < g_nn; k++) if (g_names[k].id == id) return g_names[k].s;
+  return "";
+}
+bool trail::setName(uint16_t id, const char* s, int len) {
+  storeInit();
+  if (idxOf(id) < 0) return false;
+  if (len > TRAIL_NAME_LEN) len = TRAIL_NAME_LEN;
+  int k = 0;
+  while (k < g_nn && g_names[k].id != id) k++;
+  if (len <= 0) {                   // empty name clears it
+    if (k < g_nn) { g_names[k] = g_names[g_nn - 1]; g_nn--; }
+  } else {
+    if (k == g_nn) { if (g_nn >= TRAIL_MAX) return false; g_nn++; }
+    g_names[k].id = id;
+    memset(g_names[k].s, 0, sizeof(g_names[k].s));
+    for (int i = 0; i < len; i++) g_names[k].s[i] = (s[i] >= 0x20 && s[i] < 0x7F) ? s[i] : '?';   // OLED font is ASCII
+  }
+  saveIdx();
+  return true;
+}
 bool trail::clock12() { return cfg.clock24 == 0; }
 void trail::setClock12(bool on) {
   if (on == (cfg.clock24 == 0)) return;
@@ -755,6 +857,8 @@ void trail::loop(LocationProvider*, bool, bool) {}
 void trail::flush() {}
 bool trail::recording() { return false; }
 bool trail::setRecording(bool) { return false; }
+bool trail::resume(uint16_t) { return false; }
+bool trail::lastStopDiscarded() { return false; }
 uint16_t trail::activeId() { return 0; }
 uint32_t trail::activePoints() { return 0; }
 int trail::count() { return 0; }
@@ -784,6 +888,8 @@ void trail::compassCalStart() {}
 int trail::compassCalLeft() { return -1; }
 int8_t trail::compassCalResult() { return -1; }
 const char* trail::cardinal(float) { return "-"; }
+const char* trail::name(uint16_t) { return ""; }
+bool trail::setName(uint16_t, const char*, int) { return false; }
 bool trail::clock12() { return true; }
 void trail::setClock12(bool) {}
 bool trail::handleLine(const char*, Print&) { return false; }
