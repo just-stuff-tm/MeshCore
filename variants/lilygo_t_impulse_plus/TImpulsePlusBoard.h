@@ -21,6 +21,8 @@ protected:
   unsigned long _imu_next = 0;
   unsigned long _imu_quiet_until = 0;
   uint32_t _imu_events = 0;
+  bool _mag_ok = false;
+  void magBegin();
 
 public:
   TImpulsePlusBoard() : NRF52Board("T-Impulse-Plus_OTA") {}
@@ -65,6 +67,10 @@ public:
   bool imuPoll();                            // true once per motion event (cheap: reads the INT pin)
   bool imuPresent() const { return _imu_ok; }
   uint32_t imuEvents() const { return _imu_events; }
+  // AK09916 magnetometer inside the ICM20948, reached through the ICM's I2C bypass at 0x0C
+  bool magPresent() const { return _mag_ok; }
+  bool magRead(int16_t m[3]);              // single measurement (~8 ms), raw 0.15 uT/LSB, AK09916 axes
+  bool accelRead(int16_t a[3]);            // raw accelerometer (+-2 g, 16384 LSB/g), ICM axes
   // nRF52840 DC/DC converters (REG1, and REG0 in high-voltage mode) radiate into the GPS L1 band on
   // this board: with them on the MIA-M10Q hears 0-1 satellites, with them off 12 in seconds. So they
   // run only while the GPS receiver is off.

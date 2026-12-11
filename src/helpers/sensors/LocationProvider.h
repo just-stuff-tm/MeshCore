@@ -109,6 +109,12 @@ public:
     // windows start) until setMotionSleep(false), e.g. the device has been sitting still.
     virtual void setMotionSleep(bool sleep) { }
     virtual bool isMotionSleeping() const { return false; }
+    // Speed over ground (thousandths of a knot) and course over ground (thousandths of a degree)
+    // from the last RMC. false: no valid fix or the receiver did not report them.
+    virtual bool getMotion(long& speed_mknots, long& course_mdeg) { return false; }
+    // Hold the receiver on continuously (no periodic power-down) while true, e.g. trail logging.
+    virtual void setHoldOn(bool hold) { }
+    virtual bool isHoldOn() const { return false; }
     virtual void setGpsOn(bool on) {
         _gpsOn = on;
         if (on) {

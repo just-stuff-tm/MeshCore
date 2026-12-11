@@ -129,6 +129,9 @@ public:
   int getUnreadCount() const;
   void clearUnread();
   void buzz(uint8_t pulses);
+  void haptic(uint8_t pulses);     // backtrack cues (own on/off setting)
+  bool _trail_page = false;        // backtrack page selected
+  bool _trail_compass = false;     // compass page selected
 
   UITask(mesh::MainBoard* board, DisplayDriver* display = NULL) : AbstractUITask(board), _display(display), _sensors(NULL) {
     next_batt_chck = _next_refresh = 0;

@@ -206,7 +206,7 @@ void TImpulsePlusBoard::imuBegin() {
   ok &= icmWrite(2, ICM_B2_ACCEL_CFG, 0x39);               // +-2 g, DLPF on, DLPFCFG = 7 (needed in cycle mode)
   ok &= icmWrite(2, ICM_B2_WOM_THR, WATCH_IMU_WOM_THR);
   ok &= icmWrite(2, ICM_B2_INTEL_CTRL, 0x03);              // WOM enabled, compare with previous sample
-  ok &= icmWrite(0, ICM_B0_INT_PIN_CFG, 0x20);             // INT1 active high, push-pull, latched until INT_STATUS is read
+  ok &= icmWrite(0, ICM_B0_INT_PIN_CFG, 0x22);             // INT1 active high, push-pull, latched; I2C bypass on (AK09916 on the bus)
   ok &= icmWrite(0, ICM_B0_INT_ENABLE, 0x08);              // WOM interrupt
   ok &= icmWrite(0, ICM_B0_LP_CONFIG, 0x20);               // accelerometer duty-cycled
   ok &= icmWrite(0, ICM_B0_PWR_MGMT_1, 0x21);              // low-power mode on, auto clock
@@ -216,6 +216,7 @@ void TImpulsePlusBoard::imuBegin() {
   _imu_quiet_until = millis() + 1500;                      // ignore the settling samples
   _imu_next = 0;
   _imu_ok = true;
+  magBegin();
 }
 
 bool TImpulsePlusBoard::imuPoll() {
@@ -252,4 +253,68 @@ void TImpulsePlusBoard::gpsQuiet(bool gps_on) {
     NRF_POWER->DCDCEN = en ? 1 : 0;
     if (_hv_mode) NRF_POWER->DCDCEN0 = en ? 1 : 0;
   }
+}
+
+// ---- AK09916 magnetometer (inside the ICM20948), through the ICM I2C bypass ----
+#define AK_ADDR      0x0C
+#define AK_WIA2      0x01
+#define AK_ST1       0x10
+#define AK_HXL       0x11
+#define AK_CNTL2     0x31
+#define AK_CNTL3     0x32
+
+static bool akWrite(uint8_t reg, uint8_t val) {
+  Wire1.beginTransmission(AK_ADDR);
+  Wire1.write(reg); Wire1.write(val);
+  return Wire1.endTransmission() == 0;
+}
+
+static bool akRead(uint8_t reg, uint8_t* buf, uint8_t n) {
+  Wire1.beginTransmission(AK_ADDR);
+  Wire1.write(reg);
+  if (Wire1.endTransmission(false) != 0) return false;
+  if (Wire1.requestFrom((uint8_t)AK_ADDR, n) != n) return false;
+  for (uint8_t i = 0; i < n; i++) buf[i] = Wire1.read();
+  return true;
+}
+
+void TImpulsePlusBoard::magBegin() {
+  _mag_ok = false;
+  uint8_t id = 0;
+  if (!akRead(AK_WIA2, &id, 1) || id != 0x09) return;      // no magnetometer: the compass is stubbed out
+  akWrite(AK_CNTL3, 0x01);                                 // soft reset
+  delay(2);
+  _mag_ok = akWrite(AK_CNTL2, 0x00);                       // power-down; measured on demand (single mode)
+}
+
+bool TImpulsePlusBoard::magRead(int16_t m[3]) {
+  if (!_mag_ok) return false;
+  if (!akWrite(AK_CNTL2, 0x01)) return false;              // single measurement
+  uint8_t st = 0;
+  for (int i = 0; i < 12; i++) {                           // ~8 ms typical
+    delay(1);
+    if (akRead(AK_ST1, &st, 1) && (st & 0x01)) break;
+  }
+  if (!(st & 0x01)) return false;
+  uint8_t b[8];                                            // HXL..HZH, TMPS, ST2 (reading ST2 ends the measurement)
+  if (!akRead(AK_HXL, b, 8)) return false;
+  if (b[7] & 0x08) return false;                           // magnetic overflow
+  m[0] = (int16_t)(b[0] | (b[1] << 8));
+  m[1] = (int16_t)(b[2] | (b[3] << 8));
+  m[2] = (int16_t)(b[4] | (b[5] << 8));
+  return true;
+}
+
+bool TImpulsePlusBoard::accelRead(int16_t a[3]) {
+  if (!_imu_ok) return false;
+  Wire1.beginTransmission(ICM20948_ADDRESS);
+  Wire1.write(0x2D);                                       // ACCEL_XOUT_H (bank 0)
+  if (Wire1.endTransmission(false) != 0) return false;
+  if (Wire1.requestFrom((uint8_t)ICM20948_ADDRESS, (uint8_t)6) != 6) return false;
+  uint8_t b[6];
+  for (int i = 0; i < 6; i++) b[i] = Wire1.read();
+  a[0] = (int16_t)((b[0] << 8) | b[1]);
+  a[1] = (int16_t)((b[2] << 8) | b[3]);
+  a[2] = (int16_t)((b[4] << 8) | b[5]);
+  return true;
 }

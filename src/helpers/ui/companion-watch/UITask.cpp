@@ -43,6 +43,10 @@ static MomentaryButton b_btn(WATCH_B_BTN_PIN, 1000, true, true);   // active LOW
 
 #include "icons.h"
 #include "GpsLog.h"
+#include "Trail.h"
+#if ENV_INCLUDE_GPS == 1 && defined(WATCH_TRAIL)
+  #define WATCH_TRAIL_PAGES 1
+#endif
 
 // ---------------- T-Impulse Plus watch helpers ----------------
 #ifndef WATCH_TZ_STD_HOURS
@@ -279,6 +283,40 @@ static void formatFixAge(char* buf, size_t size, uint32_t seconds) {
 }
 #endif
 
+#ifdef WATCH_TRAIL_PAGES
+static void watchLine(DisplayDriver& d, int x0, int y0, int x1, int y1) {
+  int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1, dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1, err = dx + dy;
+  for (int i = 0; i < 64; i++) {
+    d.fillRect(x0, y0, 1, 1);
+    if (x0 == x1 && y0 == y1) break;
+    int e2 = 2 * err;
+    if (e2 >= dy) { err += dy; x0 += sx; }
+    if (e2 <= dx) { err += dx; y0 += sy; }
+  }
+}
+// arrow in the 32x32 box at the left of the window, pointing "deg" clockwise from screen-up
+static void watchArrow(DisplayDriver& d, float deg) {
+  const float r = deg * (float)M_PI / 180.0f;
+  const float cx = 15.5f, cy = 15.5f;
+  const float ux = sinf(r), uy = -cosf(r);
+  int tx = (int)lroundf(cx + 14 * ux), ty = (int)lroundf(cy + 14 * uy);
+  int bx = (int)lroundf(cx - 10 * ux), by = (int)lroundf(cy - 10 * uy);
+  watchLine(d, bx, by, tx, ty);
+  watchLine(d, bx + (fabsf(ux) < 0.7f ? 1 : 0), by + (fabsf(ux) < 0.7f ? 0 : 1), tx + (fabsf(ux) < 0.7f ? 1 : 0), ty + (fabsf(ux) < 0.7f ? 0 : 1));
+  for (int s = -1; s <= 1; s += 2) {
+    const float h = r + s * 2.55f;   // +-146 degrees
+    int hx = (int)lroundf(tx + 8 * sinf(h)), hy = (int)lroundf(ty - 8 * cosf(h));
+    watchLine(d, tx, ty, hx, hy);
+  }
+}
+static void watchDist(char* out, size_t n, float m) {
+  float ft = m * 3.28084f;
+  if (ft < 1000) snprintf(out, n, "%dft", (int)lroundf(ft));
+  else if (ft < 52800) snprintf(out, n, "%.1fmi", ft / 5280.0f);
+  else snprintf(out, n, "%dmi", (int)lroundf(ft / 5280.0f));
+}
+#endif
+
 struct AdvertPath {
   char    name[32];
   uint32_t recv_timestamp;
@@ -291,6 +329,14 @@ class HomeScreen : public UIScreen {
     STATUS,
 #if ENV_INCLUDE_GPS == 1
     GPS,
+#endif
+#ifdef WATCH_TRAIL_PAGES
+    MOVE,       // speed / course / altitude, hold = trail start/stop
+    BACK,       // backtrack arrow + distance, hold = backtrack on/off
+    TRAILS,     // trail to backtrack, hold = next (older) trail
+    FAV,        // pin that trail, hold = fav on/off
+    BACKOPT,    // retrace/start x buzz on/off, hold = next combination
+    COMPASS,    // heading, hold = figure-8 calibration
 #endif
     RECENT,
     RADIO,
@@ -594,6 +640,112 @@ public:
         watchRow(display, 1, "No fix");
       }
       return 5000;
+    }
+#endif
+#ifdef WATCH_TRAIL_PAGES
+    if (_page == HomePage::MOVE) {
+      LocationProvider* l = sensors.getLocationProvider();
+      float mph = 0, crs = -1;
+      const bool m = trail::motion(l, mph, crs);
+      const bool moving = m && mph >= 1.0f;
+      if (moving) snprintf(tmp, sizeof(tmp), "%.1f mph", mph); else strcpy(tmp, "-- mph");
+      watchRow(display, 0, tmp);
+      if (moving && crs >= 0) snprintf(tmp, sizeof(tmp), "Crs %03d %s", ((int)lroundf(crs)) % 360, trail::cardinal(crs));
+      else strcpy(tmp, "Crs --");
+      watchRow(display, 1, tmp);
+      if (l != NULL && l->isActive() && l->isValid()) snprintf(tmp, sizeof(tmp), "Alt %ldft", (long)lroundf(l->getAltitude() / 1000.0f * 3.28084f));
+      else strcpy(tmp, (l != NULL && l->isActive()) ? "No fix" : "GPS idle");
+      watchRow(display, 2, tmp);
+      if (trail::recording()) { snprintf(tmp, sizeof(tmp), "REC %lupt", (unsigned long)trail::activePoints()); watchRow(display, 3, tmp); }
+      else { display.setColor(UIColor::secondary_txt); watchRow(display, 3, "hold=rec"); }
+      return 1000;
+    }
+    if (_page == HomePage::BACK) {
+      const TrailNav& n = trail::nav();
+      if (!trail::backtrack()) {
+        watchRow(display, 0, "Backtrack");
+        watchRow(display, 1, "off");
+        { const TrailMeta* fm = trail::find(trail::followId());
+          if (fm) snprintf(tmp, sizeof(tmp), "#%u %lupt", fm->id, (unsigned long)fm->points); else strcpy(tmp, "no trail");
+          watchRow(display, 2, tmp); }
+        display.setColor(UIColor::secondary_txt);
+        watchRow(display, 3, "hold=go");
+        return 2000;
+      }
+      if (!n.trail || !n.fix || !n.target) {
+        watchRow(display, 0, "Back ON");
+        watchRow(display, 1, !n.trail ? "no trail" : (!n.fix ? "No fix" : "..."));
+        display.setColor(UIColor::secondary_txt);
+        watchRow(display, 3, "hold=stop");
+        return 1000;
+      }
+      if (n.done) {
+        watchRow(display, 0, "At start!");
+        watchDist(tmp, sizeof(tmp), n.dist_m); watchRow(display, 1, tmp);
+        return 1000;
+      }
+      if (n.heading_ok) {
+        watchArrow(display, n.bearing - n.heading);
+      } else {          // no heading: true bearing as text
+        snprintf(tmp, sizeof(tmp), "%03d", ((int)lroundf(n.bearing)) % 360); display.drawTextLeftAlign(0, 4, tmp);
+        display.drawTextLeftAlign(0, 14, trail::cardinal(n.bearing));
+        display.drawTextLeftAlign(0, 24, "brg");
+      }
+      watchDist(tmp, sizeof(tmp), n.dist_m); display.drawTextLeftAlign(33, 0, tmp);
+      display.drawTextLeftAlign(33, 8, n.src == 'G' ? "GPS" : (n.src == 'M' ? "Mag" : "no hd"));
+      if (trail::target() == 1) strcpy(tmp, "Start"); else snprintf(tmp, sizeof(tmp), "R%lu", (unsigned long)n.left);
+      display.drawTextLeftAlign(33, 16, tmp);
+      display.drawTextLeftAlign(33, 24, trail::buzzOn() ? "Bz on" : "Bz --");
+      return 500;
+    }
+    if (_page == HomePage::TRAILS || _page == HomePage::FAV) {
+      const TrailMeta* fm = trail::find(trail::followId());
+      if (fm == NULL) { watchRow(display, 0, "Trails"); watchRow(display, 1, "none yet"); return 5000; }
+      snprintf(tmp, sizeof(tmp), "#%u%s%s", fm->id, (fm->flags & TRF_PINNED) ? " fav" : "", (fm->flags & TRF_OPEN) ? " R" : "");
+      watchRow(display, 0, tmp);
+      if (_page == HomePage::TRAILS) {
+        snprintf(tmp, sizeof(tmp), "%lu pts", (unsigned long)fm->points); watchRow(display, 1, tmp);
+        if (fm->start_epoch >= 1735689600UL) {
+          DateTime dt(watchLocalTime(fm->start_epoch, _node_prefs->tz_offset));
+          snprintf(tmp, sizeof(tmp), "%d/%d %02d:%02d", dt.month(), dt.day(), dt.hour(), dt.minute());
+        } else strcpy(tmp, trail::selectedId() == 0 ? "(newest)" : "");
+        watchRow(display, 2, tmp);
+        display.setColor(UIColor::secondary_txt);
+        watchRow(display, 3, "hold=older");
+      } else {
+        watchRow(display, 1, (fm->flags & TRF_PINNED) ? "pinned" : "not fav");
+        snprintf(tmp, sizeof(tmp), "%d/%d favs", trail::pins(), TRAIL_MAX_PINS); watchRow(display, 2, tmp);
+        display.setColor(UIColor::secondary_txt);
+        watchRow(display, 3, "hold=flip");
+      }
+      return 5000;
+    }
+    if (_page == HomePage::BACKOPT) {
+      watchRow(display, 0, "Back opts");
+      watchRow(display, 1, trail::target() == 1 ? "To start" : "Retrace");
+      watchRow(display, 2, trail::buzzOn() ? "Buzz on" : "Buzz off");
+      display.setColor(UIColor::secondary_txt);
+      watchRow(display, 3, "hold=next");
+      return 5000;
+    }
+    if (_page == HomePage::COMPASS) {
+      if (!trail::compassOk()) { watchRow(display, 0, "Compass"); watchRow(display, 1, "not found"); return 5000; }
+      int left = trail::compassCalLeft();
+      if (left >= 0) {
+        snprintf(tmp, sizeof(tmp), "Cal %ds", left); watchRow(display, 0, tmp);
+        watchRow(display, 1, "figure-8s");
+        watchRow(display, 2, "all ways");
+        return 500;
+      }
+      float h;
+      if (trail::compassHeading(h)) snprintf(tmp, sizeof(tmp), "Hdg %03d %s", ((int)lroundf(h)) % 360, trail::cardinal(h));
+      else strcpy(tmp, "Hdg --");
+      watchRow(display, 0, tmp);
+      int8_t res = trail::compassCalResult();
+      watchRow(display, 1, res == 0 ? "cal FAILED" : (trail::compassCalibrated() ? "cal ok" : "not cal"));
+      display.setColor(UIColor::secondary_txt);
+      watchRow(display, 3, "hold=cal");
+      return 500;
     }
 #endif
     if (_page == HomePage::RECENT) {
@@ -1125,9 +1277,17 @@ public:
     return 5000;   // next render after 5000 ms
   }
 
+  void syncTrailFlags() {
+#ifdef WATCH_TRAIL_PAGES
+    _task->_trail_page = _page == HomePage::BACK;
+    _task->_trail_compass = _page == HomePage::COMPASS;
+#endif
+  }
+
   bool handleInput(char c) override {
     if (c == KEY_LEFT || c == KEY_PREV) {
       _page = (_page + HomePage::Count - 1) % HomePage::Count;
+      syncTrailFlags();
       return true;
     }
     if (c == KEY_ENTER && (_page == HomePage::MESSAGES || _page == HomePage::FIRST)) {
@@ -1137,6 +1297,7 @@ public:
     }
     if (c == KEY_NEXT || c == KEY_RIGHT) {
       _page = (_page + 1) % HomePage::Count;
+      syncTrailFlags();
       if (_page == HomePage::RECENT) {
         _task->showAlert("Recent", 800);
       }
@@ -1177,6 +1338,45 @@ public:
 #if ENV_INCLUDE_GPS == 1
     if (c == KEY_ENTER && _page == HomePage::GPS) {
       if (_node_prefs->ui_gps_action == 1) _task->triggerGPS(); else _task->toggleGPS();
+      return true;
+    }
+#endif
+#ifdef WATCH_TRAIL_PAGES
+    if (c == KEY_ENTER && _page == HomePage::MOVE) {
+      bool ok = trail::setRecording(!trail::recording());
+      _task->showAlert(!ok ? "Trail fail" : (trail::recording() ? "Trail ON" : "Trail off"), 900);
+      return true;
+    }
+    if (c == KEY_ENTER && _page == HomePage::BACK) {
+      trail::setBacktrack(!trail::backtrack());
+      _task->showAlert(trail::backtrack() ? "Back ON" : "Back off", 900);
+      return true;
+    }
+    if (c == KEY_ENTER && _page == HomePage::TRAILS) {
+      trail::selectNext();
+      _task->showAlert(trail::selectedId() == 0 ? "Newest" : "Older", 700);
+      return true;
+    }
+    if (c == KEY_ENTER && _page == HomePage::FAV) {
+      const TrailMeta* fm = trail::find(trail::followId());
+      if (fm == NULL) { _task->showAlert("No trail", 900); return true; }
+      int rr = trail::setPinned(fm->id, !(fm->flags & TRF_PINNED));
+      fm = trail::find(trail::followId());
+      _task->showAlert(rr == -3 ? "Favs full" : ((fm && (fm->flags & TRF_PINNED)) ? "Fav ON" : "Fav off"), 900);
+      return true;
+    }
+    if (c == KEY_ENTER && _page == HomePage::BACKOPT) {   // retrace+buzz -> retrace -> start+buzz -> start
+      const int st = (trail::target() << 1) | (trail::buzzOn() ? 0 : 1);
+      const int nx = (st + 1) & 3;
+      trail::setTarget(nx >> 1);
+      trail::setBuzz((nx & 1) == 0);
+      if ((nx & 1) == 0) _task->haptic(1);
+      _task->showAlert(nx == 0 ? "Retr+buzz" : nx == 1 ? "Retrace" : nx == 2 ? "Start+buzz" : "Start", 900);
+      return true;
+    }
+    if (c == KEY_ENTER && _page == HomePage::COMPASS) {
+      if (trail::compassOk()) { trail::compassCalStart(); _task->showAlert("Fig-8 20s", 1200); }
+      else _task->showAlert("No compass", 900);
       return true;
     }
 #endif
@@ -1327,6 +1527,11 @@ bool UITask::showBLEPin() {
   return watchBondCount() == 0;   // nothing bonded yet: show it so the first phone can pair
 }
 
+#ifdef WATCH_TRAIL
+static void trailHaptic(uint8_t n) { ui_task.haptic(n); }
+static void trailGpsOn() { if (!ui_task.getGPSState()) ui_task.toggleGPS(); }
+#endif
+
 void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* node_prefs, MultiSerialInterface* serial,
                    BaseChatMesh* mesh, uint32_t ble_pin, const char* ver, const char* build_date)
 {
@@ -1392,6 +1597,9 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
       if (f.open(GPS_INIT_MARK, Adafruit_LittleFS_Namespace::FILE_O_WRITE)) { f.write((uint8_t)1); f.close(); }
     }
   }
+#endif
+#ifdef WATCH_TRAIL
+  trail::begin(trailHaptic, trailGpsOn);
 #endif
 
   splash = new SplashScreen(this, ver, build_date);
@@ -1537,6 +1745,14 @@ void UITask::buzz(uint8_t pulses) {
 #endif
 }
 
+void UITask::haptic(uint8_t pulses) {   // backtrack cues: separate on/off setting, ignores message quiet mode
+#ifdef WATCH_MOTOR_PIN
+  _motor_steps = pulses * 2;
+  _motor_next = millis();
+  motorLoop();
+#endif
+}
+
 void UITask::onControlDataRecv(const mesh::Packet* packet) {
 #if UI_DISCOVER_SCREEN
   if (packet->payload_len >= 14 && (packet->payload[0] & 0xF0) == CTL_TYPE_NODE_DISCOVER_RESP) {
@@ -1578,6 +1794,7 @@ void UITask::shutdown(bool restart){
 #ifdef WATCH_GPSLOG
   gpsLogFlush();
 #endif
+  trail::flush();
 
   #ifdef PIN_BUZZER
   /* note: we have a choice here -
@@ -1899,6 +2116,14 @@ void UITask::loop() {
 #endif
 #ifdef WATCH_HAS_ICM20948
   motionLoop();
+#endif
+#ifdef WATCH_TRAIL
+  {
+    LocationProvider* l = sensors.getLocationProvider();
+    const bool back = trail::backtrack();
+    if (l != NULL) l->setHoldOn(getGPSState() && (trail::recording() || back));   // continuous fixes
+    trail::loop(l, back, _trail_compass || (back && _trail_page));
+  }
 #endif
 #ifdef WATCH_GPSLOG
   {  // GPS stats log: one compact record every 30 s while the GPS setting is on (ring in QSPI flash)

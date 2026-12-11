@@ -2,6 +2,9 @@
 #ifdef WATCH_GPSLOG
   #include "GpsLog.h"
 #endif
+#ifdef WATCH_TRAIL
+  #include "Trail.h"
+#endif
 
 #include <Arduino.h> // needed for PlatformIO
 #ifdef ENABLE_WIFI_INTERFACE
@@ -68,6 +71,7 @@
 #define CMD_SET_DEFAULT_FLOOD_SCOPE   63
 #define CMD_GET_DEFAULT_FLOOD_SCOPE   64
 #define CMD_SEND_RAW_PACKET           65
+#define CMD_WATCH_TRAIL               0xD0  // T-Impulse watch: trails / backtrack (see Trail.h)
 #define CMD_RUN_CLI_COMMAND           66  // v14+
 
 // Stats sub-types for CMD_GET_STATS
@@ -1844,6 +1848,13 @@ void MyMesh::handleCmdFrame(size_t len) {
     } else {
       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
     }
+#ifdef WATCH_TRAIL
+  } else if (cmd_frame[0] == CMD_WATCH_TRAIL && len >= 2) {
+    int n = trail::handleBle(cmd_frame, (int)len, out_frame, MAX_FRAME_SIZE);
+    if (n > 0) _serial->writeFrame(out_frame, n);
+    else if (n == 0) writeOKFrame();
+    else writeErrFrame((uint8_t)(-n));
+#endif
   } else if (cmd_frame[0] == CMD_GET_CUSTOM_VARS) {
     out_frame[0] = RESP_CODE_CUSTOM_VARS;
     char *dp = (char *)&out_frame[1];
@@ -1857,6 +1868,17 @@ void MyMesh::handleCmdFrame(size_t len) {
       strcpy(dp, sensors.getSettingValue(i));
       dp = strchr(dp, 0);
     }
+#ifdef WATCH_TRAIL
+    {  // watch trail controls: trail, backtrack, trail_buzz, trail_target, trail_pts (read-only)
+      int used = dp - (char *)&out_frame[1];
+      int room = (int)sizeof(out_frame) - 1 - used - 2;
+      if (room > 8) {
+        if (used > 0) *dp++ = ',';
+        int n = trail::getVars(dp, room);
+        if (n > 0 && n < room) dp += n; else if (used > 0) dp--;
+      }
+    }
+#endif
     _serial->writeFrame(out_frame, dp - (char *)out_frame);
   } else if (cmd_frame[0] == CMD_SET_CUSTOM_VAR && len >= 4) {
     cmd_frame[len] = 0;
@@ -1864,6 +1886,9 @@ void MyMesh::handleCmdFrame(size_t len) {
     char *np = strchr(sp, ':'); // look for separator char
     if (np) {
       *np++ = 0; // modify 'cmd_frame', replace ':' with null
+#ifdef WATCH_TRAIL
+      if (trail::setVar(sp, np)) { writeOKFrame(); return; }
+#endif
       bool success = sensors.setSettingValue(sp, np);
       if (success) {
         #if ENV_INCLUDE_GPS == 1

@@ -1,5 +1,6 @@
 #include "GpsLog.h"
 #include <string.h>
+#include "Trail.h"
 
 #if defined(WATCH_GPSLOG) && defined(QSPIFLASH)
 #include <CustomLFS_QSPIFlash.h>
@@ -155,7 +156,7 @@ bool gpsLogClear() {
 }
 
 bool gpsLogHandleLine(const char* line, Print& out) {
-  if (strncmp(line, "gpslog", 6) != 0) return false;
+  if (strncmp(line, "gpslog", 6) != 0) return trail::handleLine(line, out);   // trail / compass commands
 #ifdef TIMPULSE_BOOTLOG
   Serial.printf("[gl] cmd '%s'\r\n", line);
 #endif
@@ -169,7 +170,7 @@ bool gpsLogHandleLine(const char* line, Print& out) {
 }
 
 void gpsLogPoll() {
-  static char buf[24]; static uint8_t n = 0;
+  static char buf[40]; static uint8_t n = 0;
   while (Serial.available()) {
     char c = (char)Serial.read();
     if (c == '\r' || c == '\n') {

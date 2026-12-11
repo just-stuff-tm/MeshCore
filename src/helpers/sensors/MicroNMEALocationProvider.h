@@ -3,6 +3,7 @@
 #include "NmeaGpsDriver.h"
 #include "LocationProvider.h"
 #include <MicroNMEA.h>
+#include <limits.h>
 #include <RTClib.h>
 #include <string.h>
 #include "GpsGuard.h"   // epochFromFields(); the guard itself only with GPS_GUARD
@@ -52,6 +53,7 @@ class MicroNMEALocationProvider : public LocationProvider {
     bool _goodFixInWindow = false;   // a fix that lets the GPS sleep (3D, or fix mode unknown)
     bool _acquiringPeriodically = false;
     bool _motionSleep = false;       // receiver held off because the device sits still
+    bool _holdOn = false;            // receiver kept on continuously (trail logging / backtrack)
     unsigned long _onceDeadline = 0;
     static const unsigned long TIME_SYNC_INTERVAL = 1800000;
 
@@ -170,6 +172,11 @@ class MicroNMEALocationProvider : public LocationProvider {
 
     void finishPeriodicAcquisition() {
         if (_firstFixInWindow == 0) fixStatsMiss();
+        if (_holdOn) {                     // held on: close the window but leave the receiver running
+            _acquiringPeriodically = false;
+            _nextAcquisition = millis() + _gpsPeriodSeconds * 1000UL;
+            return;
+        }
 #ifdef WATCH_DIAG_GPS_STAY
         _acquiringPeriodically = false;   // diagnostic: keep the receiver on after the window closes
         _nextAcquisition = millis() + _gpsPeriodSeconds * 1000UL;
@@ -346,6 +353,31 @@ public:
 
     bool isMotionSleeping() const override { return _motionSleep; }
 
+    bool getMotion(long& speed_mknots, long& course_mdeg) override {
+        if (!_driver->isActive() || !nmea.isValid()) return false;
+        const long spd = nmea.getSpeed();
+        const long crs = nmea.getCourse();
+        if (spd == LONG_MIN) return false;
+        speed_mknots = spd;
+        course_mdeg = crs == LONG_MIN ? -1 : crs;
+        return true;
+    }
+
+    void setHoldOn(bool hold) override {
+        if (hold == _holdOn) return;
+        _holdOn = hold;
+        if (hold) {
+            // receiver off between periodic windows: start a window now; it stays open while held
+            if (_gpsOn && !_motionSleep && !_driver->isActive()) startPeriodicAcquisition();
+        } else if (_gpsPeriodSeconds > 0 && _driver->isActive() && !_acquiringPeriodically && _onceDeadline == 0) {
+            _driver->stop();               // back to the normal duty cycle
+            nmea.clear();
+            time_valid = 0;
+            _nextAcquisition = millis() + _gpsPeriodSeconds * 1000UL;
+        }
+    }
+    bool isHoldOn() const override { return _holdOn; }
+
     bool startOnce() override {
         _motionSleep = false;
         if (_gpsOn) { // already on, acquire now
@@ -468,7 +500,11 @@ public:
             }
         }
 
+        if (_holdOn && _gpsOn && !_motionSleep && !_driver->isActive()) {
+            startPeriodicAcquisition();    // held on (e.g. after motion sleep ended): restart now
+        }
         if (_gpsOn && !_motionSleep && _gpsPeriodSeconds > 0 && !_acquiringPeriodically &&
+            !(_holdOn && _driver->isActive()) &&
             (long)(millis() - _nextAcquisition) >= 0) {
             startPeriodicAcquisition();
         }
