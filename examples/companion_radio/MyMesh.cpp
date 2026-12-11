@@ -1,4 +1,7 @@
 #include "MyMesh.h"
+#ifdef WATCH_GPSLOG
+  #include "GpsLog.h"
+#endif
 
 #include <Arduino.h> // needed for PlatformIO
 #ifdef ENABLE_WIFI_INTERFACE
@@ -2556,6 +2559,10 @@ void MyMesh::checkCLIRescueCmd() {
 
     } else if (strcmp(cli_command, "reboot") == 0) {
       board.reboot();  // doesn't return
+#ifdef WATCH_GPSLOG
+    } else if (gpsLogHandleLine(cli_command, Serial)) {
+      // handled
+#endif
     } else {
       Serial.println("  Error: unknown command");
     }
@@ -2598,6 +2605,9 @@ void MyMesh::loop() {
     checkCLIRescueCmd();
   } else {
     checkSerialInterface();
+#ifdef WATCH_GPSLOG
+    gpsLogPoll();   // watch build: USB serial is otherwise unused outside CLI rescue
+#endif
 #if defined(ENABLE_WIFI_INTERFACE) && defined(RP2040_PLATFORM) && !defined(ENABLE_USB_INTERFACE)
     // RP2040 WiFi builds are headless and have no way into the rescue CLI (that needs a
     // display + long-press), so serve config commands on the otherwise unused USB serial

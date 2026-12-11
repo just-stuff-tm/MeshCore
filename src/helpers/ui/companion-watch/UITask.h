@@ -109,6 +109,12 @@ class UITask : public AbstractUITask {
   unsigned long _motor_next = 0;
   bool _pairing_shown = false;
   void motorLoop();
+#ifdef WATCH_HAS_ICM20948
+  void motionLoop();       // IMU wake-on-motion: wake the screen, GPS sleep when still / wake on motion
+  unsigned long _still_since = 0;
+  unsigned long _screen_off_at = 0;
+  bool _screen_was_on = true;
+#endif
   void recordMessage(const char* from, const char* text, bool channel);
 
 public:

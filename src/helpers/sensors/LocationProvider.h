@@ -105,6 +105,10 @@ public:
     virtual bool isGpsOn() const { return _gpsOn; }
     virtual uint32_t getAcquisitionAge() const { return 0; }
     virtual bool startOnce() { return false; }
+    // Motion-sleep: the GPS stays configured "on" but its receiver is powered down (and no periodic
+    // windows start) until setMotionSleep(false), e.g. the device has been sitting still.
+    virtual void setMotionSleep(bool sleep) { }
+    virtual bool isMotionSleeping() const { return false; }
     virtual void setGpsOn(bool on) {
         _gpsOn = on;
         if (on) {

@@ -51,6 +51,9 @@ void TImpulsePlusBoard::begin() {
   delay(10); // give sx1262 some time to power up
 
   chargerBegin();
+#ifdef WATCH_HAS_ICM20948
+  imuBegin();
+#endif
 }
 
 // ---- SGM41562 charger (own I2C bus: the OLED is on P0.20/P0.15, the charger on P1.08/P0.11) ----
@@ -126,4 +129,95 @@ void TImpulsePlusBoard::chargerService(bool force) {
   if (sgmRead(SGM_REG01, v) && (v & 0x08)) sgmWrite(SGM_REG01, 0xA4);   // charging on (all models)
   sgmRead(0x02, _chg_regs[0]); sgmRead(0x03, _chg_regs[1]); sgmRead(0x04, _chg_regs[2]);
   sgmRead(0x0C, _chg_regs[3]);
+}
+
+// ---- ICM20948 wake-on-motion (V1.0 boards; V1.1 has a QMI8658A and fails the WHO_AM_I check) ----
+// Address 0x69, bus P1.08/P0.11 (shared with the charger, Wire1), INT = P0.07 (active high, latched).
+// Register sequence follows LilyGO's ICM20948_WE library (wake-on-motion example) and the datasheet:
+// gyro off, accelerometer in duty-cycled low-power mode at ~17.6 Hz, WOM compares each sample with
+// the previous one against a threshold of 16 LSB (64 mg), WOM interrupt on INT1.
+#define ICM_BANK_SEL        0x7F
+#define ICM_B0_WHO_AM_I     0x00
+#define ICM_B0_LP_CONFIG    0x05
+#define ICM_B0_PWR_MGMT_1   0x06
+#define ICM_B0_PWR_MGMT_2   0x07
+#define ICM_B0_INT_PIN_CFG  0x0F
+#define ICM_B0_INT_ENABLE   0x10
+#define ICM_B0_INT_STATUS   0x19
+#define ICM_B2_ODR_ALIGN    0x09
+#define ICM_B2_SMPLRT_DIV1  0x10
+#define ICM_B2_SMPLRT_DIV2  0x11
+#define ICM_B2_INTEL_CTRL   0x12
+#define ICM_B2_WOM_THR      0x13
+#define ICM_B2_ACCEL_CFG    0x14
+#ifndef WATCH_IMU_WOM_THR
+  #define WATCH_IMU_WOM_THR 16        // 4 mg per LSB
+#endif
+
+static bool icmWrite(uint8_t bank, uint8_t reg, uint8_t val) {
+  Wire1.beginTransmission(ICM20948_ADDRESS);
+  Wire1.write(ICM_BANK_SEL); Wire1.write(bank << 4);
+  if (Wire1.endTransmission() != 0) return false;
+  Wire1.beginTransmission(ICM20948_ADDRESS);
+  Wire1.write(reg); Wire1.write(val);
+  bool ok = Wire1.endTransmission() == 0;
+  if (bank != 0) {   // always leave bank 0 selected
+    Wire1.beginTransmission(ICM20948_ADDRESS);
+    Wire1.write(ICM_BANK_SEL); Wire1.write(0);
+    Wire1.endTransmission();
+  }
+  return ok;
+}
+
+static bool icmRead0(uint8_t reg, uint8_t& val) {   // bank 0 only (it is always the selected bank)
+  Wire1.beginTransmission(ICM20948_ADDRESS);
+  Wire1.write(reg);
+  if (Wire1.endTransmission(false) != 0) return false;
+  if (Wire1.requestFrom((uint8_t)ICM20948_ADDRESS, (uint8_t)1) != 1) return false;
+  val = Wire1.read();
+  return true;
+}
+
+void TImpulsePlusBoard::imuBegin() {
+  _imu_ok = false;
+  uint8_t id = 0;
+  icmWrite(0, ICM_B0_PWR_MGMT_1, 0x80);                    // device reset
+  delay(15);
+  icmWrite(0, ICM_B0_PWR_MGMT_1, 0x01);                    // wake, auto clock
+  delay(10);
+  if (!icmRead0(ICM_B0_WHO_AM_I, id) || id != 0xEA) return;   // not an ICM20948 (V1.1 board or bus fault)
+
+  bool ok = true;
+  ok &= icmWrite(0, ICM_B0_PWR_MGMT_2, 0x07);              // gyro off, accelerometer on
+  ok &= icmWrite(2, ICM_B2_ODR_ALIGN, 0x01);
+  ok &= icmWrite(2, ICM_B2_SMPLRT_DIV1, 0x00);             // ODR = 1125 / (1 + 63) = 17.6 Hz
+  ok &= icmWrite(2, ICM_B2_SMPLRT_DIV2, 63);
+  ok &= icmWrite(2, ICM_B2_ACCEL_CFG, 0x39);               // +-2 g, DLPF on, DLPFCFG = 7 (needed in cycle mode)
+  ok &= icmWrite(2, ICM_B2_WOM_THR, WATCH_IMU_WOM_THR);
+  ok &= icmWrite(2, ICM_B2_INTEL_CTRL, 0x03);              // WOM enabled, compare with previous sample
+  ok &= icmWrite(0, ICM_B0_INT_PIN_CFG, 0x20);             // INT1 active high, push-pull, latched until INT_STATUS is read
+  ok &= icmWrite(0, ICM_B0_INT_ENABLE, 0x08);              // WOM interrupt
+  ok &= icmWrite(0, ICM_B0_LP_CONFIG, 0x20);               // accelerometer duty-cycled
+  ok &= icmWrite(0, ICM_B0_PWR_MGMT_1, 0x21);              // low-power mode on, auto clock
+  if (!ok) return;
+
+  pinMode(ICM20948_INT, INPUT);
+  _imu_quiet_until = millis() + 1500;                      // ignore the settling samples
+  _imu_next = 0;
+  _imu_ok = true;
+}
+
+bool TImpulsePlusBoard::imuPoll() {
+  if (!_imu_ok) return false;
+  unsigned long now = millis();
+  const bool pin = digitalRead(ICM20948_INT) == HIGH;
+  // INT pin high: read (and clear) the status at most every 50 ms. Pin low: still read it once a
+  // second as a safety net in case the INT line does not reach the MCU.
+  if ((long)(now - _imu_next) < 0) return false;
+  _imu_next = now + (pin ? 50 : 1000);
+  uint8_t st = 0;
+  if (!icmRead0(ICM_B0_INT_STATUS, st)) return false;
+  if ((long)(now - _imu_quiet_until) < 0) return false;
+  if (st & 0x08) { _imu_events++; return true; }
+  return false;
 }

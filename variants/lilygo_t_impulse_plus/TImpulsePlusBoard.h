@@ -16,6 +16,11 @@ protected:
   bool _hv_mode = false;
   uint8_t _chg_regs[4] = {0, 0, 0, 0};   // REG02, REG03, REG04, REG0C (for the debug log)
   unsigned long _chg_next = 0;
+  // ICM20948 wake-on-motion (accelerometer only, duty-cycled low-power mode)
+  bool _imu_ok = false;
+  unsigned long _imu_next = 0;
+  unsigned long _imu_quiet_until = 0;
+  uint32_t _imu_events = 0;
 
 public:
   TImpulsePlusBoard() : NRF52Board("T-Impulse-Plus_OTA") {}
@@ -56,6 +61,10 @@ public:
   // in "default mode" with charging DISABLED (REG01 CEB=1) and a watchdog that resets
   // it back to that state, so the firmware must enable charging and stop the watchdog.
   void chargerBegin();
+  void imuBegin();                           // ICM20948 on the charger bus (Wire1), wake-on-motion armed
+  bool imuPoll();                            // true once per motion event (cheap: reads the INT pin)
+  bool imuPresent() const { return _imu_ok; }
+  uint32_t imuEvents() const { return _imu_events; }
   void chargerService(bool force = false);   // call often; rate-limits itself to every 10 s
   // 0 = charger not answering, 1 = not charging, 2 = pre-charge, 3 = charging, 4 = charge done
   uint8_t getChargeState() const { return _chg_state; }

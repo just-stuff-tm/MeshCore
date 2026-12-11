@@ -42,6 +42,7 @@ static MomentaryButton b_btn(WATCH_B_BTN_PIN, 1000, true, true);   // active LOW
 #define CTL_TYPE_NODE_DISCOVER_RESP     0x90
 
 #include "icons.h"
+#include "GpsLog.h"
 
 // ---------------- T-Impulse Plus watch helpers ----------------
 #ifndef WATCH_TZ_STD_HOURS
@@ -49,6 +50,15 @@ static MomentaryButton b_btn(WATCH_B_BTN_PIN, 1000, true, true);   // active LOW
 #endif
 #ifndef WATCH_TZ_US_DST
   #define WATCH_TZ_US_DST     1      // apply US DST rules (2nd Sun Mar .. 1st Sun Nov)
+#endif
+#ifndef WATCH_GPS_STILL_SLEEP_MS
+  #define WATCH_GPS_STILL_SLEEP_MS 300000UL      // still this long -> GPS receiver off (5 min)
+#endif
+#ifndef WATCH_GPS_SLEEP_BOOT_GRACE_MS
+  #define WATCH_GPS_SLEEP_BOOT_GRACE_MS 600000UL // never GPS-sleep in the first 10 min after boot
+#endif
+#ifndef WATCH_MOTION_WAKE_HOLDOFF_MS
+  #define WATCH_MOTION_WAKE_HOLDOFF_MS 3000UL    // screen must have been off this long before motion wakes it
 #endif
 #ifndef WATCH_GPS_DEFAULT_PERIOD
   #define WATCH_GPS_DEFAULT_PERIOD 1800   // s, GPS duty-cycle when turned on from the watch
@@ -550,11 +560,13 @@ public:
       if (nmea == NULL) { watchRow(display, 0, "GPS"); watchRow(display, 1, "no GPS"); return 5000; }
       LocationProvider::SkyView sky;
       nmea->getSkyView(sky);
-      const bool sleeping = gps_state && period != 0 && !nmea->isActive();
-      const bool hasFix = gps_state && nmea->isValid();
+      const bool motionSleep = gps_state && nmea->isMotionSleeping();
+      const bool sleeping = gps_state && !motionSleep && period != 0 && !nmea->isActive();
+      const bool hasFix = gps_state && !motionSleep && nmea->isValid();
       char grid[8] = "";
       if (hasFix) watchMaidenhead(grid, nmea->getLatitude(), nmea->getLongitude());
       if (!gps_state) strcpy(tmp, "GPS off");
+      else if (motionSleep) strcpy(tmp, "GPS sleep");
       else if (sleeping) strcpy(tmp, "GPS zzz");
       else if (!hasFix) strcpy(tmp, "GPS no fix");
       else if (sky.fixMode >= 2) snprintf(tmp, sizeof(tmp), "%uD %s", (unsigned)sky.fixMode, grid);
@@ -563,6 +575,20 @@ public:
       if (!gps_state) {
         display.setColor(UIColor::secondary_txt);
         watchRow(display, 3, "hold=on");
+        return 5000;
+      }
+      if (motionSleep) {   // receiver off while the fob sits still; show the last fix, if any
+        const LocationProvider::LastFix lf = nmea->getLastFix();
+        display.setColor(UIColor::secondary_txt);
+        watchRow(display, 1, "move=wake");
+        if (lf.valid) {
+          snprintf(tmp, sizeof(tmp), "%.4f", lf.latitude / 1000000.);
+          watchRow(display, 2, tmp);
+          snprintf(tmp, sizeof(tmp), "%.4f", lf.longitude / 1000000.);
+          watchRow(display, 3, tmp);
+        } else {
+          watchRow(display, 3, "no fix");
+        }
         return 5000;
       }
       snprintf(tmp, sizeof(tmp), "view%u u%u", (unsigned)sky.inView, (unsigned)sky.used);
@@ -947,6 +973,8 @@ public:
         strcpy(buf, gps_state ? "gps off(hw)" : "gps off(sw)");
       } else if (!gps_state) {
         strcpy(buf, "gps off");
+      } else if (nmea != NULL && nmea->isMotionSleeping()) {
+        strcpy(buf, "gps sleep (still)");
       } else if (period == 0) {
         strcpy(buf, "gps on");
       } else {
@@ -1568,6 +1596,9 @@ void UITask::setCurrScreen(UIScreen* c) {
   hardware-agnostic pre-shutdown activity should be done here
 */
 void UITask::shutdown(bool restart){
+#ifdef WATCH_GPSLOG
+  gpsLogFlush();
+#endif
 
   #ifdef PIN_BUZZER
   /* note: we have a choice here -
@@ -1628,6 +1659,11 @@ void UITask::loop() {
         (unsigned long)(millis() / 1000), _display ? (int)_display->isOn() : -1, lvl,
         (unsigned long)edges, (unsigned)getBattMilliVolts(), (int)board.isExternalPowered(),
         (int)board.getChargeState(), (int)board.isChargerInputGood(), (unsigned)board.getChargerId(), (unsigned)board.getChargerReg(0), (unsigned)board.getChargerReg(1), (unsigned)board.getChargerReg(2), (unsigned)board.getChargerReg(3), (int)board.isHighVoltageMode(), (int)hasConnection(), getUnreadCount());
+#ifdef WATCH_HAS_ICM20948
+      Serial.printf("[imu] present=%d events=%lu still=%lus gpsleep=%d\r\n", (int)board.imuPresent(),
+        (unsigned long)board.imuEvents(), (unsigned long)((millis() - _still_since) / 1000UL),
+        (sensors.getLocationProvider() && sensors.getLocationProvider()->isMotionSleeping()) ? 1 : 0);
+#endif
 #if ENV_INCLUDE_GPS == 1
       { char dg[160]; dg[0] = 0; LocationProvider* l = sensors.getLocationProvider();
         if (l) l->formatDiagnostics(dg, sizeof(dg));
@@ -1879,6 +1915,41 @@ void UITask::loop() {
 #ifdef PIN_VIBRATION
   vibration.loop();
 #endif
+#ifdef WATCH_HAS_ICM20948
+  motionLoop();
+#endif
+#ifdef WATCH_GPSLOG
+  {  // GPS stats log: one compact record every 30 s while the GPS setting is on (ring in QSPI flash)
+    static unsigned long next_rec = 30000;
+    if ((long)(millis() - next_rec) >= 0) {
+      next_rec = millis() + 30000;
+      LocationProvider* l = sensors.getLocationProvider();
+      if (l != NULL && getGPSState()) {
+        GpsLogRec r; memset(&r, 0, sizeof(r));
+        LocationProvider::SkyView sv; l->getSkyView(sv);
+        const bool valid = l->isValid();
+        r.up_s = millis() / 1000UL;
+        r.epoch = rtc_clock.getCurrentTime();
+        r.batt_mv = getBattMilliVolts();
+        r.in_view = sv.inView; r.used = sv.used; r.best_snr = sv.bestSnr; r.strong = sv.strong; r.tracked = sv.tracked;
+        r.fix_type = !valid ? 0 : (sv.fixMode >= 2 ? sv.fixMode : 1);
+        if (valid) { r.lat = l->getLatitude(); r.lon = l->getLongitude(); }
+        else { const LocationProvider::LastFix lf = l->getLastFix(); if (lf.valid) { r.lat = lf.latitude; r.lon = lf.longitude; r.flags |= 0x40; } }
+        r.flags |= 0x01;
+        if (l->isActive()) r.flags |= 0x02;
+        if (l->isMotionSleeping()) r.flags |= 0x04;
+        if (valid) r.flags |= 0x08;
+        if (_display != NULL && _display->isOn()) r.flags |= 0x10;
+#ifdef WATCH_HAS_ICM20948
+        if (board.imuPresent()) r.flags |= 0x20;
+        r.imu_events = (uint16_t)board.imuEvents();
+#endif
+        if (board.isExternalPowered()) r.flags |= 0x80;
+        gpsLogAdd(r);
+      }
+    }
+  }
+#endif
 #ifdef WATCH_HAS_SGM41562
   board.chargerService();   // keeps charging enabled and the charger watchdog off (rate-limited)
 #endif
@@ -1964,6 +2035,48 @@ void UITask::lockButtons(bool lock) {
   _unlock_until = 0;
   checkDisplayOn(0);
   showAlert(lock ? "Keys locked" : "Unlocked", 800);
+}
+#endif
+
+#ifdef WATCH_HAS_ICM20948
+void UITask::motionLoop() {
+  const unsigned long now = millis();
+  const bool moved = board.imuPoll();
+  if (!board.imuPresent()) return;   // no IMU (other board revision): no motion features
+
+  // remember when the screen went dark, so a motion shortly after the auto-off does not re-wake it
+  const bool on = _display != NULL && _display->isOn();
+  if (_screen_was_on && !on) _screen_off_at = now;
+  _screen_was_on = on;
+
+  LocationProvider* loc =
+#if ENV_INCLUDE_GPS == 1
+    _sensors != NULL ? _sensors->getLocationProvider() : NULL;
+#else
+    NULL;
+#endif
+
+  if (moved) {
+    _still_since = now;
+    if (loc != NULL && loc->isMotionSleeping()) {   // moving again: GPS back on (new acquisition)
+      loc->setMotionSleep(false);
+      _next_refresh = 0;
+    }
+    if (_display != NULL && !on && (unsigned long)(now - _screen_off_at) >= WATCH_MOTION_WAKE_HOLDOFF_MS) {
+      checkDisplayOn(0);   // same wake as the touch key: screen on, auto-off timer restarted
+    }
+    return;
+  }
+
+  // GPS sleep: conservative. Only after >= 10 min of uptime, >= 5 min of stillness, a first fix
+  // already obtained (so ephemeris is in), and not in the middle of an acquisition that has
+  // no valid fix yet.
+  if (loc != NULL && !loc->isMotionSleeping() && now >= WATCH_GPS_SLEEP_BOOT_GRACE_MS &&
+      (unsigned long)(now - _still_since) >= WATCH_GPS_STILL_SLEEP_MS &&
+      getGPSState() && loc->hasValidFix() && (!loc->isActive() || loc->isValid())) {
+    loc->setMotionSleep(true);
+    _next_refresh = 0;
+  }
 }
 #endif
 

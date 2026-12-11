@@ -51,6 +51,7 @@ class MicroNMEALocationProvider : public LocationProvider {
     unsigned long _firstFixInWindow = 0;
     bool _goodFixInWindow = false;   // a fix that lets the GPS sleep (3D, or fix mode unknown)
     bool _acquiringPeriodically = false;
+    bool _motionSleep = false;       // receiver held off because the device sits still
     unsigned long _onceDeadline = 0;
     static const unsigned long TIME_SYNC_INTERVAL = 1800000;
 
@@ -250,6 +251,7 @@ public:
 
     void begin() override {
         _begin_calls++;
+        _motionSleep = false;
         _onceDeadline = 0;
         const bool wasActive = _driver->isActive();
         _driver->begin();
@@ -319,7 +321,28 @@ public:
         return (uint32_t)(millis() - _acquisitionStarted) / 1000UL;
     }
 
+    void setMotionSleep(bool sleep) override {
+        if (sleep == _motionSleep) return;
+        if (sleep) {
+            _motionSleep = true;
+            _onceDeadline = 0;
+            _acquiringPeriodically = false;
+            if (_driver->isActive()) _driver->stop();
+            nmea.clear();
+            time_valid = 0;
+        } else {
+            _motionSleep = false;
+            if (_gpsOn) {            // same as turning the GPS on: a new acquisition starts now
+                begin();
+                reset();
+            }
+        }
+    }
+
+    bool isMotionSleeping() const override { return _motionSleep; }
+
     bool startOnce() override {
+        _motionSleep = false;
         if (_gpsOn) { // already on, acquire now
             _nextAcquisition = millis();
             return true;
@@ -440,7 +463,7 @@ public:
             }
         }
 
-        if (_gpsOn && _gpsPeriodSeconds > 0 && !_acquiringPeriodically &&
+        if (_gpsOn && !_motionSleep && _gpsPeriodSeconds > 0 && !_acquiringPeriodically &&
             (long)(millis() - _nextAcquisition) >= 0) {
             startPeriodicAcquisition();
         }
